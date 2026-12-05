@@ -43,12 +43,15 @@ Bộ firmware hợp nhất **2 phần mềm vào chung 1 bo màn hình cảm ứ
    - Trong bản gốc, phần mềm Sạc ZTE dùng `GPIO 22 = CTX, GPIO 27 = CRX`, còn phần mềm Klara dùng `GPIO 27 = CTX, GPIO 22 = CRX`.
    - Bản tích hợp bổ sung nút **đảo chân `22 ↔ 27` lưu trong Flash NVS** ngay trên màn hình cảm ứng (ở cả **Sạc ZTE**, **Pin VinFast** và **LingBo UART**) cũng như trong Web LAN:
      - Nếu bạn hàn cố định `SN65HVD230` theo chuẩn ZTE (`IO22 -> CTX`, `IO27 -> CRX`): khi sang chế độ **Pin VinFast**, chỉ cần chạm nút **`TX27/RX22` → `TX22/RX27`** 1 lần (mạch tự nhớ vĩnh viễn trong NVS) là dùng chung luôn giắc CAN đó!
-2. **Cô lập hoàn toàn bộ nhớ RAM & Phân vùng OTA (`min_spiffs.csv`):**
-   - Khi chạy **Chế độ Sạc ZTE**, LVGL không cấp phát bất kỳ byte RAM tĩnh hay động nào (`0 byte`), giữ nguyên **> 100 KB Heap trống** cho đồng thời **Wi-Fi + WebServer + MQTT + Bluetooth BLE JK BMS + TLS HTTPS OTA**.
-   - Khi chạy **Menu 4-in-1 / LingBo / VinFast / Makita**, Wi-Fi và BLE tắt hoàn toàn giúp giao diện cảm ứng LVGL mượt tối đa và xung 1-Wire Makita chính xác tới từng micro-giây; chân quạt `GPIO 26` tự động khóa ở mức `LOW` an toàn.
-3. **Tùy chọn chế độ khi cấp nguồn (`Boot: Menu` ↔ `Boot: ZTE`):**
-   - Trên góc trên Menu chính (hoặc trong Web LAN), bấm **`Boot: Menu`** (mặc định: bật điện hiện Menu 4-in-1) hoặc **`Boot: ZTE`** (bật điện vào thẳng bộ điều khiển Sạc ZTE + kết nối 4G tự động).
-   - Kể cả khi đang bật `Boot: ZTE`, bấm nút **`MENU`** trên màn hình Sạc (hoặc bấm nhả nhanh nút cứng `BOOT (GPIO 0)` khi vừa cấp điện) vẫn về ngay Menu 4-in-1.
+2. **Giao diện tương phản cao nút bấm lớn & Cảm ứng `CydTouch` tự nhận trục:**
+   - Toàn bộ 4 chế độ được thiết kế đồng nhất trên `TFT_eSPI` (bảng màu OLED Slate độ tương phản cao, chữ Font 2 & Font 4 sắc nét, nút bấm cao `34–96px`, chia trang rõ ràng thay cho thanh trượt nhỏ khó chạm).
+   - Driver cảm ứng **`CydTouch` (XPT2046 12-bit lọc trung vị 3 mẫu)** tự động nhận trục `swapXY`, tự kế thừa cấu hình cân cảm ứng đã lưu trên mạch, chống nhảy đúp khi chuyển màn hình và hỗ trợ **nhấn giữ tăng/giảm nhanh** thông số (`-0.5V/+0.5V`, `-1A/+1A`, tinh chỉnh LingBo). Giữ nút cứng `BOOT (IO0)` 3 giây bất cứ lúc nào để cân chỉnh lại cảm ứng 3 điểm.
+3. **Cô lập hoàn toàn bộ nhớ RAM & Phân vùng OTA (`min_spiffs.csv`):**
+   - Khi chạy **Chế độ Sạc ZTE**, giữ nguyên **> 100 KB Heap trống** cho đồng thời **Wi-Fi + WebServer + MQTT + Bluetooth BLE JK BMS + TLS HTTPS OTA**.
+   - Khi chạy **Menu 4-in-1 / LingBo / VinFast / Makita**, Wi-Fi và BLE tắt hoàn toàn giúp chuyển qua lại giữa các công cụ tức thì (`< 10ms`) và xung 1-Wire Makita chính xác tới từng micro-giây; chân quạt `GPIO 26` tự động khóa ở mức `LOW` an toàn.
+4. **Tùy chọn chế độ khi cấp nguồn (`KD:MENU` ↔ `KD:SAC ZTE`):**
+   - Trên góc trên Menu chính (hoặc trang Cài đặt 2/2 của Sạc ZTE / Web LAN), bấm **`KD:MENU`** (mặc định: bật điện hiện Menu 4-in-1) hoặc **`KD:SAC ZTE`** (bật điện vào thẳng bộ điều khiển Sạc ZTE + kết nối 4G tự động).
+   - Kể cả khi đang bật `KD:SAC ZTE`, bấm nút **`MENU`** trên màn hình Sạc (hoặc bấm nhả nhanh nút cứng `BOOT (GPIO 0)` khi vừa cấp điện) vẫn về ngay Menu 4-in-1.
 
 ---
 
