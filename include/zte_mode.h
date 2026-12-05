@@ -157,7 +157,7 @@ static String  reqConnectMac       = "";
 static uint8_t reqConnectType      = 0;
 static String  reqConnectName      = "";
 
-#define MAX_BLE_LIST 12
+#define MAX_BLE_LIST 16
 struct BleDevInfo {
   String  name;
   String  mac;
@@ -166,11 +166,12 @@ struct BleDevInfo {
   bool    isJk;
 };
 static BleDevInfo bleList[MAX_BLE_LIST];
-static int        bleListCount   = 0;
-static bool       bleScanRunning = false;
-static bool       bleScanReqWeb  = false;
+static int        bleListCount      = 0;
+static bool       bleScanRunning    = false;
+static bool       bleScanReqWeb     = false;
+static bool       jkAutoScanConnect = false;
 
-#define MAX_SAVED_BMS 5
+#define MAX_SAVED_BMS 8
 struct SavedBms {
   char    name[20];
   char    mac[18];
@@ -181,6 +182,21 @@ static SavedBms savedBms[MAX_SAVED_BMS];
 static int      savedBmsCount = 0;
 static int      activeBmsIdx  = -1;
 static int      reqSwitchBms  = -1;
+
+#define MAX_BMS_PICK 16
+struct BmsPickEntry {
+  String  name;
+  String  mac;
+  uint8_t addrType;
+  int     rssi;     // -127 neu la pin da luu nhung chua quet thay
+  bool    isJk;
+  bool    isSaved;
+};
+static BmsPickEntry bmsPick[MAX_BMS_PICK];
+static int          bmsPickCount = 0;
+static int          bmsListPage  = 0;
+static bool         bmsShowList  = false;
+static bool         show4gModal  = false;
 
 static uint8_t  jkBuf[340];
 static uint16_t jkBufLen    = 0;
@@ -316,6 +332,10 @@ static void loadSettingsAndHistory() {
     char k[12]; snprintf(k, sizeof(k), "bms_%d", i);
     if (prefs.getBytesLength(k) == sizeof(SavedBms)) {
       prefs.getBytes(k, &savedBms[i], sizeof(SavedBms));
+    }
+    if (jkMac.length() >= 11 && String(savedBms[i].mac).equalsIgnoreCase(jkMac)) {
+      activeBmsIdx = i;
+      jkName = String(savedBms[i].name);
     }
   }
 
@@ -509,36 +529,150 @@ static void decodeJkCellInfo(const uint8_t* d) {
   jkDataDirty = true;
 }
 
-static void jkSendCmd(uint8_t cmd) {
-  if (!jkWriteChar) return;
+static void jkSendCmdTo(NimBLERemoteCharacteristic* chr, uint8_t cmd) {
+  if (!chr) return;
   uint8_t frame[20] = {0};
   frame[0] = 0xAA; frame[1] = 0x55; frame[2] = 0x90; frame[3] = 0xEB;
   frame[4] = cmd;  frame[5] = 0x00;
   uint8_t sum = 0;
   for (int i = 0; i < 19; i++) sum += frame[i];
   frame[19] = sum;
-  jkWriteChar->writeValue(frame, 20, false);
+  bool needResp = !chr->canWriteNoResponse();
+  chr->writeValue(frame, 20, needResp);
+}
+
+static void jbdSendPoll(NimBLERemoteCharacteristic* chr, uint8_t reg) {
+  if (!chr) return;
+  // reg = 0x03 (Basic Info) hoac 0x04 (Cell Voltages) chuan JBD / Xiaoxiang BMS
+  uint16_t chk = 0x10000U - reg;
+  uint8_t frame[7] = { 0xDD, 0xA5, reg, 0x00, (uint8_t)(chk >> 8), (uint8_t)(chk & 0xFF), 0x77 };
+  bool needResp = !chr->canWriteNoResponse();
+  chr->writeValue(frame, 7, needResp);
+}
+
+static NimBLERemoteCharacteristic* jkWriteAltChar = nullptr;
+static NimBLERemoteCharacteristic* jbdWriteChar   = nullptr;
+static bool     bmsIsJbd        = false;
+static uint8_t  jbdBuf[160]     = {0};
+static uint16_t jbdBufLen       = 0;
+static volatile uint32_t jkRxByteCount = 0;
+static volatile bool     jkGotFrame03  = false;
+static uint8_t  jkDbgBytes[16] = {0};
+static uint8_t  jkDbgLen       = 0;
+static uint8_t  jkHdrWin[4]    = {0};
+
+static void decodeJbdFrame(const uint8_t* f, uint16_t totalLen) {
+  if (totalLen < 7 || f[0] != 0xDD || f[totalLen - 1] != 0x77) return;
+  uint8_t cmd    = f[1];
+  uint8_t status = f[2];
+  uint8_t dLen   = f[3];
+  if (status != 0x00 || (uint16_t)(dLen + 7) != totalLen) return;
+
+  uint16_t sum = status + dLen;
+  for (uint8_t i = 0; i < dLen; i++) sum += f[4 + i];
+  uint16_t calcChk = (uint16_t)(0x10000U - (sum & 0xFFFFU));
+  uint16_t rxChk   = ((uint16_t)f[4 + dLen] << 8) | f[5 + dLen];
+  if (calcChk != rxChk) return;
+
+  const uint8_t* p = f + 4;
+  bmsIsJbd = true;
+  if (cmd == 0x03 && dLen >= 23) {
+    jkPackV  = (((uint16_t)p[0] << 8) | p[1]) * 0.01f;
+    jkPackI  = ((int16_t)(((uint16_t)p[2] << 8) | p[3])) * 0.01f;
+    jkRemAh  = (((uint16_t)p[4] << 8) | p[5]) * 0.01f;
+    jkCapAh  = (((uint16_t)p[6] << 8) | p[7]) * 0.01f;
+    jkSoc    = constrain((int)p[19], 0, 100);
+    jkChgMos = (p[20] & 0x01) != 0;
+    jkDisMos = (p[20] & 0x02) != 0;
+    uint8_t ntcCnt = p[22];
+    if (ntcCnt >= 1 && dLen >= 25) jkTemp1 = ((int)(((uint16_t)p[23] << 8) | p[24]) - 2731) * 0.1f;
+    if (ntcCnt >= 2 && dLen >= 27) jkTemp2 = ((int)(((uint16_t)p[25] << 8) | p[26]) - 2731) * 0.1f;
+    else jkTemp2 = jkTemp1;
+    jkMosTemp = max(jkTemp1, jkTemp2);
+    jkLastRxMs  = millis();
+    jkDataDirty = true;
+  } else if (cmd == 0x04 && dLen >= 4) {
+    int nCells = min((int)(dLen / 2), 32);
+    uint8_t cnt = 0;
+    float minV = 99.0f, maxV = 0.0f;
+    uint8_t minP = 0, maxP = 0;
+    for (int i = 0; i < nCells; i++) {
+      float cv = (((uint16_t)p[i * 2] << 8) | p[i * 2 + 1]) * 0.001f;
+      if (cv > 0.5f && cv < 5.0f && cnt < 32) {
+        jkCells[cnt]   = cv;
+        jkCellNum[cnt] = i + 1;
+        cnt++;
+        if (cv < minV) { minV = cv; minP = cnt; }
+        if (cv > maxV) { maxV = cv; maxP = cnt; }
+      }
+    }
+    jkCellCount = cnt;
+    jkMinCell   = (cnt > 0) ? minV : 0.0f;
+    jkMaxCell   = (cnt > 0) ? maxV : 0.0f;
+    jkMinPos    = minP;
+    jkMaxPos    = maxP;
+    jkDeltaMv   = (cnt > 0) ? (maxV - minV) * 1000.0f : 0.0f;
+    jkLastRxMs  = millis();
+    jkDataDirty = true;
+  }
+}
+
+static void jkSendCmd(uint8_t cmd) {
+  jkSendCmdTo(jkWriteChar, cmd);
 }
 
 static void jkNotifyCallback(NimBLERemoteCharacteristic* pChr, uint8_t* pData, size_t len, bool isNotify) {
   (void)pChr; (void)isNotify;
-  if (len >= 4 && pData[0] == 0x55 && pData[1] == 0xAA && pData[2] == 0xEB && pData[3] == 0x90) {
-    jkBufLen = 0;
-  }
-  if (jkBufLen + len > sizeof(jkBuf)) {
-    jkBufLen = 0;
-    return;
-  }
-  memcpy(jkBuf + jkBufLen, pData, len);
-  jkBufLen += len;
+  for (size_t k = 0; k < len; k++) {
+    uint8_t b = pData[k];
+    if (jkDbgLen < 16) jkDbgBytes[jkDbgLen++] = b;
+    jkRxByteCount++;
 
-  if (jkBufLen >= 300) {
-    uint8_t crc = 0;
-    for (int i = 0; i < 299; i++) crc += jkBuf[i];
-    if (crc == jkBuf[299] && jkBuf[4] == 0x02) {
-      decodeJkCellInfo(jkBuf);
+    // 1) Bo ghep khung JK BMS (55 AA EB 90 ... 300 bytes)
+    jkHdrWin[0] = jkHdrWin[1];
+    jkHdrWin[1] = jkHdrWin[2];
+    jkHdrWin[2] = jkHdrWin[3];
+    jkHdrWin[3] = b;
+
+    if (jkHdrWin[0] == 0x55 && jkHdrWin[1] == 0xAA && jkHdrWin[2] == 0xEB && jkHdrWin[3] == 0x90) {
+      jkBuf[0] = 0x55; jkBuf[1] = 0xAA; jkBuf[2] = 0xEB; jkBuf[3] = 0x90;
+      jkBufLen = 4;
+    } else if (jkBufLen >= 4 && jkBufLen < sizeof(jkBuf)) {
+      jkBuf[jkBufLen++] = b;
+      if (jkBufLen == 300) {
+        uint8_t crc = 0;
+        for (int i = 0; i < 299; i++) crc += jkBuf[i];
+        if (crc == jkBuf[299]) {
+          bmsIsJbd   = false;
+          jkLastRxMs = millis();
+          if (jkBuf[4] == 0x03) jkGotFrame03 = true;
+          else if (jkBuf[4] == 0x02) decodeJkCellInfo(jkBuf);
+        }
+        jkBufLen = 0;
+      }
     }
-    jkBufLen = 0;
+
+    // 2) Bo ghep khung JBD / Xiaoxiang Smart BMS (DD <03|04> 00 <len> ... 77)
+    if (jbdBufLen == 0) {
+      if (b == 0xDD) jbdBuf[jbdBufLen++] = 0xDD;
+    } else if (jbdBufLen == 1) {
+      if (b == 0x03 || b == 0x04) jbdBuf[jbdBufLen++] = b;
+      else if (b == 0xDD) { jbdBuf[0] = 0xDD; jbdBufLen = 1; }
+      else jbdBufLen = 0;
+    } else if (jbdBufLen < sizeof(jbdBuf)) {
+      jbdBuf[jbdBufLen++] = b;
+      if (jbdBufLen >= 4) {
+        uint16_t expLen = (uint16_t)jbdBuf[3] + 7;
+        if (expLen > sizeof(jbdBuf)) {
+          jbdBufLen = 0;
+        } else if (jbdBufLen == expLen) {
+          decodeJbdFrame(jbdBuf, jbdBufLen);
+          jbdBufLen = 0;
+        }
+      }
+    } else {
+      jbdBufLen = 0;
+    }
   }
 }
 
@@ -546,12 +680,65 @@ static void disconnectJkBms(bool pauseAutoReconnect) {
   jkAutoConnectPaused = pauseAutoReconnect;
   if (jkClient && jkClient->isConnected()) {
     jkClient->disconnect();
+    delay(150);
   }
-  jkConnected = false;
-  jkWriteChar = nullptr;
-  jkNotifyChar = nullptr;
+  jkConnected    = false;
+  jkWriteChar    = nullptr;
+  jkWriteAltChar = nullptr;
+  jbdWriteChar   = nullptr;
+  jkNotifyChar   = nullptr;
   if (pauseAutoReconnect) {
-    jkLastErr = "Da ngat BLE (nhuong ket noi cho App ĐT)";
+    jkLastErr = "Da ngat BLE (nhuong App DT)";
+  }
+}
+
+static void rebuildBmsPickList() {
+  bmsPickCount = 0;
+  bool savedDirty = false;
+
+  // 1. Dua cac JK BMS quet duoc truc tiep (da sap xep song manh -> yeu) len dau danh sach
+  for (int i = 0; i < bleListCount && bmsPickCount < MAX_BMS_PICK; i++) {
+    if (!bleList[i].isJk) continue;
+    String dName = bleList[i].name;
+    bool isSaved = false;
+    for (int s = 0; s < savedBmsCount; s++) {
+      if (String(savedBms[s].mac).equalsIgnoreCase(bleList[i].mac)) {
+        isSaved = true;
+        if (dName == "(Khong ten)" && strlen(savedBms[s].name) > 0) {
+          dName = String(savedBms[s].name);
+        } else if (dName != "(Khong ten)" && dName.length() > 0 &&
+                   (strchr(savedBms[s].name, ':') != nullptr || strlen(savedBms[s].name) == 0)) {
+          strncpy(savedBms[s].name, dName.c_str(), 19);
+          savedBms[s].name[19] = '\0';
+          savedDirty = true;
+        }
+        if (jkMac.equalsIgnoreCase(bleList[i].mac) && dName != "(Khong ten)") {
+          jkName = dName;
+        }
+        break;
+      }
+    }
+    bmsPick[bmsPickCount++] = { dName, bleList[i].mac, bleList[i].addrType, bleList[i].rssi, true, isSaved };
+  }
+  if (savedDirty) persistSavedBms();
+
+  // 2. Bo sung cac pin da luu trong bo nho nhung tam thoi chua phat song trong lan quet vua roi
+  for (int s = 0; s < savedBmsCount && bmsPickCount < MAX_BMS_PICK; s++) {
+    bool exists = false;
+    for (int p = 0; p < bmsPickCount; p++) {
+      if (bmsPick[p].mac.equalsIgnoreCase(savedBms[s].mac)) { exists = true; break; }
+    }
+    if (!exists) {
+      bmsPick[bmsPickCount++] = {
+        String(savedBms[s].name), String(savedBms[s].mac), savedBms[s].addrType, -127, true, true
+      };
+    }
+  }
+
+  // 3. Cac thiet bi BLE co ten khac (phong truong hop BMS doi ten an UUID 0xFFE0)
+  for (int i = 0; i < bleListCount && bmsPickCount < MAX_BMS_PICK; i++) {
+    if (bleList[i].isJk || bleList[i].name == "(Khong ten)") continue;
+    bmsPick[bmsPickCount++] = { bleList[i].name, bleList[i].mac, bleList[i].addrType, bleList[i].rssi, false, false };
   }
 }
 
@@ -563,14 +750,30 @@ static bool connectJkBmsByMac(const String& mac, uint8_t addrType) {
     bleConnectingNow = false;
     return false;
   }
+
+  NimBLEDevice::getScan()->stop();
   if (jkClient && jkClient->isConnected()) {
     jkClient->disconnect();
-    delay(120);
+    delay(200);
   }
   if (!jkClient) {
     jkClient = NimBLEDevice::createClient();
   }
   jkClient->setConnectTimeout(4);
+
+  // Xoa du lieu cu de khong hien nham thong so cua pin truoc do
+  jkCellCount   = 0;
+  jkPackV       = 0.0f;
+  jkPackI       = 0.0f;
+  jkSoc         = 0;
+  jkDeltaMv     = 0.0f;
+  jkBufLen      = 0;
+  jbdBufLen     = 0;
+  bmsIsJbd      = false;
+  jkGotFrame03  = false;
+  jkDbgLen      = 0;
+  jkRxByteCount = 0;
+  memset(jkHdrWin, 0, sizeof(jkHdrWin));
 
   pumpCanRx();
   NimBLEAddress addr(mac.c_str(), addrType);
@@ -579,57 +782,127 @@ static bool connectJkBmsByMac(const String& mac, uint8_t addrType) {
     NimBLEAddress addrAlt(mac.c_str(), addrType == 0 ? 1 : 0);
     if (!jkClient->connect(addrAlt)) {
       jkConnected = false;
-      jkLastErr = "Khong ket noi duoc BLE (tat App JK tren ĐT & dua gan pin)";
+      jkLastErr = "Khong ket noi duoc (dua gan pin & tat App DT)";
       bleConnectingNow = false;
       return false;
     }
   }
   pumpCanRx();
 
-  NimBLERemoteService* pSvc = jkClient->getService(NimBLEUUID((uint16_t)0xFFE0));
-  if (!pSvc) pSvc = jkClient->getService(NimBLEUUID((uint16_t)0xFF00));
-  if (!pSvc) {
-    jkClient->disconnect();
-    jkConnected = false;
-    jkLastErr = "Thiet bi khong co dich vu JK BMS (0xFFE0)";
+  NimBLERemoteService* pSvcJk  = jkClient->getService(NimBLEUUID((uint16_t)0xFFE0));
+  NimBLERemoteService* pSvcJbd = jkClient->getService(NimBLEUUID((uint16_t)0xFF00));
+  if (!pSvcJk && !pSvcJbd) {
+    disconnectJkBms(false);
+    jkLastErr = "Thiet bi khong co dich vu BMS (FFE0/FF00)";
     bleConnectingNow = false;
     return false;
   }
 
-  jkWriteChar  = nullptr;
-  jkNotifyChar = nullptr;
-  NimBLEUUID uuidFFE1((uint16_t)0xFFE1);
-  auto* chars = pSvc->getCharacteristics(true);
+  jkWriteChar    = nullptr;
+  jkWriteAltChar = nullptr;
+  jbdWriteChar   = nullptr;
+  jkNotifyChar   = nullptr;
 
-  for (auto* c : *chars) {
-    if (c->getUUID().equals(uuidFFE1)) {
-      if (c->canNotify() && !jkNotifyChar) jkNotifyChar = c;
-      if ((c->canWriteNoResponse() || c->canWrite()) && !jkWriteChar) jkWriteChar = c;
+  auto subCharacteristic = [](NimBLERemoteCharacteristic* c) {
+    // QUAN TRONG: Ghi CCCD 0x2902 voi response=true theo chuan Bluetooth SIG (bat buoc cho chip Barrot 28:D4:1E!)
+    if (!c->subscribe(true, jkNotifyCallback, true)) {
+      c->subscribe(true, jkNotifyCallback, false);
     }
-  }
-  if (!jkNotifyChar || !jkWriteChar) {
+  };
+
+  if (pSvcJk) {
+    auto* chars = pSvcJk->getCharacteristics(true);
+    NimBLERemoteCharacteristic* dedicatedWrite = nullptr;
+    NimBLERemoteCharacteristic* sharedWrite    = nullptr;
     for (auto* c : *chars) {
-      if (c->canNotify() && !jkNotifyChar) jkNotifyChar = c;
-      if ((c->canWriteNoResponse() || c->canWrite()) && !jkWriteChar) jkWriteChar = c;
+      bool canN = c->canNotify();
+      bool canW = (c->canWriteNoResponse() || c->canWrite());
+      if (canN) {
+        subCharacteristic(c);
+        if (!jkNotifyChar) jkNotifyChar = c;
+      }
+      if (canW) {
+        if (!canN && !dedicatedWrite) dedicatedWrite = c;
+        else if (!sharedWrite) sharedWrite = c;
+        else if (!dedicatedWrite) dedicatedWrite = c;
+      }
+    }
+    // Uu tien kenh sharedWrite (Notify+Write 0xFFE1 = UART truyen thang JK BMS); kenh dedicatedWrite tren 28:D4:1E la cong AT
+    if (sharedWrite) {
+      jkWriteChar    = sharedWrite;
+      jkWriteAltChar = dedicatedWrite;
+    } else {
+      jkWriteChar    = dedicatedWrite;
+      jkWriteAltChar = nullptr;
     }
   }
 
-  if (!jkNotifyChar || !jkWriteChar) {
-    jkClient->disconnect();
-    jkConnected = false;
-    jkLastErr = "Khong tim thay kenh du lieu 0xFFE1";
+  if (pSvcJbd) {
+    auto* charsJ = pSvcJbd->getCharacteristics(true);
+    NimBLEUUID uFF02((uint16_t)0xFF02);
+    for (auto* c : *charsJ) {
+      if (c->canNotify()) {
+        subCharacteristic(c);
+        if (!jkNotifyChar) jkNotifyChar = c;
+      }
+      if ((c->canWriteNoResponse() || c->canWrite()) && (c->getUUID().equals(uFF02) || !jbdWriteChar)) {
+        jbdWriteChar = c;
+      }
+    }
+  }
+
+  if (!jkNotifyChar || (!jkWriteChar && !jbdWriteChar)) {
+    disconnectJkBms(false);
+    jkLastErr = "Khong tim thay kenh du lieu BMS";
     bleConnectingNow = false;
     return false;
   }
 
-  jkBufLen = 0;
-  jkNotifyChar->subscribe(true, jkNotifyCallback);
-  delay(180);
+  delay(200);
   pumpCanRx();
-  jkSendCmd(0x97);
-  delay(180);
-  pumpCanRx();
-  jkSendCmd(0x96);
+
+  auto runJkHandshake = [](NimBLERemoteCharacteristic* wChr) {
+    if (!wChr) return;
+    jkGotFrame03 = false;
+    jkSendCmdTo(wChr, 0x97);
+    // Cho khung 0x03 (Device Info 300 byte) hoan tat truoc khi gui 0x96 (~450-550ms) de khong xung dot UART tren chip 28:D4:1E
+    for (int i = 0; i < 11 && !jkGotFrame03 && jkCellCount == 0; i++) {
+      delay(50);
+      pumpCanRx();
+    }
+    delay(60);
+    jkSendCmdTo(wChr, 0x96);
+    for (int i = 0; i < 20 && jkCellCount == 0; i++) {
+      delay(50);
+      pumpCanRx();
+    }
+  };
+
+  if (jkWriteChar) {
+    runJkHandshake(jkWriteChar);
+    if (jkCellCount == 0 && jkWriteAltChar != nullptr) {
+      NimBLERemoteCharacteristic* tmp = jkWriteChar;
+      jkWriteChar    = jkWriteAltChar;
+      jkWriteAltChar = tmp;
+      runJkHandshake(jkWriteChar);
+    }
+  }
+  if (jkCellCount == 0 && jbdWriteChar != nullptr) {
+    jbdSendPoll(jbdWriteChar, 0x03);
+    delay(200);
+    jbdSendPoll(jbdWriteChar, 0x04);
+    for (int i = 0; i < 10 && jkCellCount == 0; i++) {
+      delay(50);
+      pumpCanRx();
+    }
+  }
+
+  Serial.printf("[BMS] %s FFE0=%d FF00=%d altW=%d jbd=%d rx=%lu cells=%u V=%.2f SOC=%d hex=",
+                mac.c_str(), pSvcJk ? 1 : 0, pSvcJbd ? 1 : 0, jkWriteAltChar ? 1 : 0, (int)bmsIsJbd,
+                (unsigned long)jkRxByteCount, (unsigned)jkCellCount, jkPackV, jkSoc);
+  for (int i = 0; i < jkDbgLen; i++) Serial.printf("%02X", jkDbgBytes[i]);
+  Serial.println();
+
   jkConnected         = true;
   jkAutoConnectPaused = false;
   jkLastRxMs          = millis();
@@ -637,80 +910,86 @@ static bool connectJkBmsByMac(const String& mac, uint8_t addrType) {
   return true;
 }
 
+static bool isLikelyJkDevice(NimBLEAdvertisedDevice& dev, const String& name, const String& mac) {
+  if (dev.isAdvertisingService(NimBLEUUID((uint16_t)0xFFE0))) return true;
+  if (dev.isAdvertisingService(NimBLEUUID((uint16_t)0xFF00))) return true;
+  String low = name;
+  low.toLowerCase();
+  if (low.startsWith("jk") || low.indexOf("jk-") >= 0 || low.indexOf("jk_") >= 0 || low.indexOf("jkbms") >= 0) return true;
+  std::string mfg = dev.getManufacturerData();
+  if (mfg.size() >= 2 && (uint8_t)mfg[0] == 0x65 && (uint8_t)mfg[1] == 0x0B) return true;
+  for (int s = 0; s < savedBmsCount; s++) {
+    if (String(savedBms[s].mac).equalsIgnoreCase(mac)) return true;
+  }
+  return false;
+}
+
 static void scanBleDevicesToList() {
   bleScanRunning = true;
   if (jkClient && jkClient->isConnected()) {
     jkClient->disconnect();
-    jkConnected = false;
-    delay(120);
+    delay(150);
   }
+  jkConnected = false;
   bleListCount = 0;
   NimBLEScan* pScan = NimBLEDevice::getScan();
   pScan->stop();
   pScan->clearResults();
   pScan->setActiveScan(true);
-  pScan->setInterval(160);
-  pScan->setWindow(50);
+  pScan->setInterval(96);
+  pScan->setWindow(64);
   pScan->setDuplicateFilter(true);
-  NimBLEScanResults results = pScan->start(5, false);
+  NimBLEScanResults results = pScan->start(4, false);
   pumpCanRx();
 
   for (int i = 0; i < results.getCount() && bleListCount < MAX_BLE_LIST; i++) {
     NimBLEAdvertisedDevice dev = results.getDevice(i);
     String name = dev.getName().c_str();
+    name.trim();
     String mac  = dev.getAddress().toString().c_str();
-    bool matchSvc  = dev.isAdvertisingService(NimBLEUUID((uint16_t)0xFFE0));
-    bool matchName = (name.startsWith("JK") || name.indexOf("JK-") >= 0 || name.indexOf("JK_") >= 0);
-    bool isJk = matchSvc || matchName;
+    bool isJk   = isLikelyJkDevice(dev, name, mac);
 
-    int pos = bleListCount;
-    if (isJk) {
-      for (int k = bleListCount; k > 0; k--) bleList[k] = bleList[k - 1];
-      pos = 0;
-    }
-    bleList[pos].name     = (name.length() > 0) ? name : "(Khong ten)";
-    bleList[pos].mac      = mac;
-    bleList[pos].addrType = dev.getAddress().getType();
-    bleList[pos].rssi     = dev.getRSSI();
-    bleList[pos].isJk     = isJk;
+    bleList[bleListCount].name     = (name.length() > 0) ? name : "(Khong ten)";
+    bleList[bleListCount].mac      = mac;
+    bleList[bleListCount].addrType = dev.getAddress().getType();
+    bleList[bleListCount].rssi     = dev.getRSSI();
+    bleList[bleListCount].isJk     = isJk;
     bleListCount++;
   }
+
+  // Sap xep: JK BMS len dau va uu tien song manh nhat (RSSI lon nhat, vd -65 > -92)
+  for (int i = 0; i < bleListCount - 1; i++) {
+    for (int j = i + 1; j < bleListCount; j++) {
+      bool swapIt = false;
+      if (!bleList[i].isJk && bleList[j].isJk) swapIt = true;
+      else if (bleList[i].isJk == bleList[j].isJk && bleList[j].rssi > bleList[i].rssi) swapIt = true;
+      if (swapIt) {
+        BleDevInfo tmp = bleList[i];
+        bleList[i] = bleList[j];
+        bleList[j] = tmp;
+      }
+    }
+  }
+
   pScan->clearResults();
+  rebuildBmsPickList();
   bleScanRunning = false;
 }
 
-static bool scanAndConnectJkBms() {
+static bool scanAndConnectStrongestJk() {
   jkAutoConnectPaused = false;
-  if (jkClient && jkClient->isConnected()) {
-    jkClient->disconnect();
-    jkConnected = false;
-  }
-  NimBLEScan* pScan = NimBLEDevice::getScan();
-  pScan->stop();
-  pScan->clearResults();
-  pScan->setActiveScan(true);
-  pScan->setInterval(160);
-  pScan->setWindow(50);
-  NimBLEScanResults results = pScan->start(5, false);
-  pumpCanRx();
-
-  for (int i = 0; i < results.getCount(); i++) {
-    NimBLEAdvertisedDevice dev = results.getDevice(i);
-    String name = dev.getName().c_str();
-    bool matchSvc  = dev.isAdvertisingService(NimBLEUUID((uint16_t)0xFFE0));
-    bool matchName = (name.startsWith("JK") || name.indexOf("JK-") >= 0 || name.indexOf("JK_") >= 0);
-    if (matchSvc || matchName) {
-      jkMac      = dev.getAddress().toString().c_str();
-      jkAddrType = dev.getAddress().getType();
-      jkName     = name.length() > 0 ? name : jkMac;
+  scanBleDevicesToList();
+  for (int i = 0; i < bleListCount; i++) {
+    if (bleList[i].isJk) {
+      jkMac      = bleList[i].mac;
+      jkAddrType = bleList[i].addrType;
+      jkName     = bleList[i].name != "(Khong ten)" ? bleList[i].name : jkMac;
       saveJkMac();
       upsertSavedBms(jkName, jkMac, jkAddrType, jk32sMode);
-      pScan->clearResults();
       return connectJkBmsByMac(jkMac, jkAddrType);
     }
   }
-  pScan->clearResults();
-  jkLastErr = "Khong tim thay JK BMS nao khi quet BLE";
+  jkLastErr = "Khong tim thay pin JK BMS nao gan day";
   return false;
 }
 
@@ -1107,7 +1386,7 @@ static void updateChargingLogic() {
   }
 }
 
-// ================= GIAO DIEN MAN HINH 2.8" RO NET, NUT BAM LON (TFT_eSPI + CydTouch) =================
+// ================= GIAO DIEN MAN HINH 2.8" TRUC QUAN, CO DANH SACH CHON PIN JK BMS =================
 static void setScreenPower(bool on) {
   screenAsleep = !on;
   digitalWrite(TFT_BL_PIN, on ? HIGH : LOW);
@@ -1130,46 +1409,93 @@ static void drawStatusPill(int x, int y, int w, int h, uint16_t bg, const char* 
   tft.drawString(txt, x + w / 2, y + h / 2, 2);
 }
 
+static void drawSignalBars(int x, int bottomY, int rssi) {
+  int bars = 0;
+  uint16_t col = UiCol::MUTED;
+  if (rssi > -120) {
+    if (rssi >= -72)      { bars = 4; col = UiCol::GREEN_TXT; }
+    else if (rssi >= -82) { bars = 3; col = UiCol::GREEN_TXT; }
+    else if (rssi >= -90) { bars = 2; col = UiCol::YELLOW; }
+    else                  { bars = 1; col = UiCol::ORANGE_TXT; }
+  }
+  for (int b = 0; b < 4; b++) {
+    int bh = 5 + b * 4;
+    int bx = x + b * 4;
+    uint16_t c = (b < bars) ? col : UiCol::CARD2;
+    tft.fillRect(bx, bottomY - bh, 3, bh, c);
+  }
+}
+
+static void drawBatteryGaugeIcon(int x, int y, int w, int h, int soc) {
+  soc = constrain(soc, 0, 100);
+  uint16_t fillCol = (soc >= 50) ? UiCol::BTN_GREEN : (soc >= 20 ? UiCol::BTN_ORANGE : UiCol::BTN_RED);
+  uint16_t bdCol   = (soc >= 50) ? UiCol::GREEN_TXT : (soc >= 20 ? UiCol::YELLOW : UiCol::RED_TXT);
+  tft.fillRoundRect(x, y, w, h, 5, rgb565(10, 18, 32));
+  tft.drawRoundRect(x, y, w, h, 5, bdCol);
+  tft.fillRoundRect(x + w, y + h / 2 - 6, 4, 12, 2, bdCol); // Cuc duong pin
+  int fw = ((w - 6) * soc) / 100;
+  if (fw > 0) tft.fillRoundRect(x + 3, y + 3, fw, h - 6, 3, fillCol);
+  char sb[10];
+  snprintf(sb, sizeof(sb), "%d%%", soc);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(UiCol::TEXT);
+  tft.drawString(sb, x + w / 2, y + h / 2 + 1, 2);
+}
+
 static void drawHeaderAndTabs() {
-  if (credUntilMs > millis()) return;
+  tft.fillRect(0, 0, SCREEN_W, 25, UiCol::HEADER);
+  tft.drawFastHLine(0, 24, SCREEN_W, UiCol::BORDER);
 
-  tft.fillRect(0, 0, SCREEN_W, 26, UiCol::HEADER);
-  tft.drawFastHLine(0, 25, SCREEN_W, UiCol::BORDER);
-
+  // Cham tron trang thai Wi-Fi + IP ro net
+  tft.fillCircle(9, 12, 4, apMode ? UiCol::YELLOW : UiCol::GREEN_TXT);
   tft.setTextDatum(ML_DATUM);
   tft.setTextColor(apMode ? UiCol::YELLOW : UiCol::TEXT, UiCol::HEADER);
   String ipStr = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
-  tft.drawString((apMode ? "AP:" : "IP:") + ipStr, 5, 13, 2);
+  tft.drawString(ipStr, 17, 12, 2);
 
-  drawStatusPill(174, 3, 40, 20, mqttOnline ? UiCol::BTN_GREEN : UiCol::CARD2,
+  drawStatusPill(164, 3, 36, 19, mqttOnline ? UiCol::BTN_GREEN : UiCol::CARD2,
                  "4G", mqttOnline ? UiCol::TEXT : UiCol::MUTED);
-  drawStatusPill(217, 3, 40, 20,
-                 jkConnected ? UiCol::BTN_GREEN : (jkAutoConnectPaused ? UiCol::BTN_RED : UiCol::CARD2),
-                 "JK", (jkConnected || jkAutoConnectPaused) ? UiCol::TEXT : UiCol::MUTED);
-  drawStatusPill(260, 3, 56, 20, canOnline ? UiCol::BTN_GREEN : UiCol::CARD2,
-                 canBaudLabels[canBaudIdx], canOnline ? UiCol::TEXT : UiCol::YELLOW);
 
-  tft.fillRect(0, 203, SCREEN_W, 37, UiCol::BG);
-  tft.drawFastHLine(0, 203, SCREEN_W, UiCol::BORDER);
+  char bmsBadge[12];
+  uint16_t bmsBg = UiCol::CARD2;
+  uint16_t bmsFg = UiCol::MUTED;
+  if (jkConnected) {
+    snprintf(bmsBadge, sizeof(bmsBadge), "%d%%", jkSoc);
+    bmsBg = UiCol::BTN_GREEN;
+    bmsFg = UiCol::TEXT;
+  } else if (jkAutoConnectPaused) {
+    snprintf(bmsBadge, sizeof(bmsBadge), "NGAT");
+    bmsBg = UiCol::BTN_RED;
+    bmsFg = UiCol::TEXT;
+  } else {
+    snprintf(bmsBadge, sizeof(bmsBadge), "BMS");
+  }
+  drawStatusPill(203, 3, 55, 19, bmsBg, bmsBadge, bmsFg);
+
+  drawStatusPill(261, 3, 55, 19, canOnline ? UiCol::BTN_GREEN : UiCol::CARD2,
+                 canOnline ? canBaudLabels[canBaudIdx] : "CAN--",
+                 canOnline ? UiCol::TEXT : UiCol::MUTED);
+
+  tft.fillRect(0, 204, SCREEN_W, 36, UiCol::BG);
+  tft.drawFastHLine(0, 204, SCREEN_W, UiCol::BORDER);
 
   bool confirmExit = (menuExitConfirmUntil > millis());
-  auto tabBg = [&](ScreenTab t) { return currentTab == t ? UiCol::BTN_BLUE : UiCol::NAV_IDLE; };
-  auto tabBd = [&](ScreenTab t) { return currentTab == t ? (uint16_t)0xFFFF : UiCol::BORDER; };
-
-  uiDrawBtn(2,   205, 50, 33, tabBg(TAB_MAIN),     "SAC",  2, UiCol::TEXT, tabBd(TAB_MAIN));
-  uiDrawBtn(55,  205, 50, 33, tabBg(TAB_BMS),      "BMS",  2, UiCol::TEXT, tabBd(TAB_BMS));
-  uiDrawBtn(108, 205, 50, 33, tabBg(TAB_SETTINGS), "CAI",  2, UiCol::TEXT, tabBd(TAB_SETTINGS));
-  uiDrawBtn(161, 205, 50, 33, tabBg(TAB_HISTORY),  "LSU",  2, UiCol::TEXT, tabBd(TAB_HISTORY));
-  uiDrawBtn(214, 205, 50, 33, tabBg(TAB_CAN),      "CAN",  2, UiCol::TEXT, tabBd(TAB_CAN));
-  uiDrawBtn(267, 205, 51, 33, confirmExit ? UiCol::BTN_RED : UiCol::BTN_ORANGE,
+  const char* labels[5] = { "SAC", "BMS", "CAI", "LSU", "CAN" };
+  for (int i = 0; i < 5; i++) {
+    int bx = 2 + i * 53;
+    bool act = ((int)currentTab == i);
+    uiDrawBtn(bx, 206, 50, 32, act ? UiCol::BTN_BLUE : UiCol::NAV_IDLE,
+              labels[i], 2, UiCol::TEXT, act ? (uint16_t)0xFFFF : UiCol::BORDER);
+    if (act) tft.fillRect(bx + 6, 206, 38, 3, UiCol::CYAN);
+  }
+  uiDrawBtn(267, 206, 51, 32, confirmExit ? UiCol::BTN_RED : UiCol::BTN_ORANGE,
             confirmExit ? "THOAT" : "MENU", 2, UiCol::TEXT, 0xFFFF);
 }
 
 static void drawMainDynamic() {
-  if (credUntilMs > millis()) return;
-  char buf[60];
+  char buf[64];
 
-  // 3 o thong so thuc to ro o hang tren
+  // 3 o thong so thuc o hang tren
   tft.setTextDatum(MC_DATUM);
   tft.setTextPadding(90);
   tft.setTextColor(canOnline ? UiCol::GREEN_TXT : UiCol::MUTED, UiCol::CARD);
@@ -1182,61 +1508,72 @@ static void drawMainDynamic() {
 
   tft.setTextPadding(96);
   tft.setTextColor(actualTemp >= 62.0f ? UiCol::RED_TXT : UiCol::YELLOW, UiCol::CARD);
-  snprintf(buf, sizeof(buf), "%.0fW %.0fC", actualPower, actualTemp);
-  tft.drawString(buf, 264, 57, 2);
+  snprintf(buf, sizeof(buf), "%.0fW | %.0fC", actualPower, actualTemp);
+  tft.drawString(buf, 264, 56, 2);
   tft.setTextPadding(0);
 
-  // Thanh tom tat nang luong / JK BMS bang Font 2 de doc
-  tft.fillRect(4, 75, 312, 20, UiCol::BG);
-  tft.setTextDatum(ML_DATUM);
-  tft.setTextColor(jkConnected ? UiCol::GREEN_TXT : UiCol::MUTED, UiCol::BG);
+  // Thanh PIN do hoa truc quan (cham vao nhay sang tab BMS de chon pin!)
   if (jkConnected) {
-    int eta = computeEtaMinutes();
-    if (eta > 0) {
-      snprintf(buf, sizeof(buf), "Pin %d%%->%d%% (~%dp) dV:%.0fmV %.0fWh",
-               jkSoc, targetSoc, eta, jkDeltaMv, sessionWh);
-    } else {
-      snprintf(buf, sizeof(buf), "Pin %d%% (%.1fV dV:%.0fmV) Q:%d%%",
-               jkSoc, jkPackV, jkDeltaMv, fanCurrentPct);
+    uint16_t barBorder = (jkSoc >= 25) ? UiCol::GREEN_TXT : UiCol::YELLOW;
+    tft.fillRoundRect(4, 75, 312, 22, 5, rgb565(10, 22, 38));
+    int fillW = map(constrain(jkSoc, 0, 100), 0, 100, 0, 308);
+    if (fillW > 0) {
+      uint16_t fillC = (jkSoc >= 45) ? rgb565(12, 118, 66) : (jkSoc >= 20 ? rgb565(140, 88, 10) : rgb565(148, 28, 38));
+      tft.fillRoundRect(6, 77, fillW, 18, 4, fillC);
     }
+    tft.drawRoundRect(4, 75, 312, 22, 5, barBorder);
+    String shortPin = jkName.substring(0, 11);
+    snprintf(buf, sizeof(buf), "%s: %d%% | %.2fV | dV:%.0fmV",
+             shortPin.c_str(), jkSoc, jkPackV, jkDeltaMv);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(UiCol::TEXT);
+    tft.drawString(buf, 160, 86, 2);
   } else {
-    snprintf(buf, sizeof(buf), "Nap:%.2fAh %.0fWh TG:%02lu:%02lu Q:%d%%",
-             sessionAh, sessionWh, (unsigned long)(sessionDuration / 60),
-             (unsigned long)(sessionDuration % 60), fanCurrentPct);
+    uiDrawCard(4, 75, 312, 22, UiCol::CARD, UiCol::YELLOW);
+    tft.setTextDatum(MC_DATUM);
+    if (isCharging || sessionWh >= 1.0f) {
+      tft.setTextColor(UiCol::CYAN, UiCol::CARD);
+      snprintf(buf, sizeof(buf), "Nap: %.2fAh (%.0fWh) | TG:%02lu:%02lu | Q:%d%%",
+               sessionAh, sessionWh, (unsigned long)(sessionDuration / 60),
+               (unsigned long)(sessionDuration % 60), fanCurrentPct);
+      tft.drawString(buf, 160, 86, 2);
+    } else {
+      tft.setTextColor(UiCol::YELLOW, UiCol::CARD);
+      tft.drawString("Chua chon Pin JK -> Cham day de QUET PIN", 160, 86, 2);
+    }
   }
-  tft.drawString(buf, 6, 85, 2);
 
   if (mainUiDirty) {
     mainUiDirty = false;
-    uiDrawCard(61, 98, 94, 38, UiCol::CARD, UiCol::BORDER);
+    uiDrawCard(59, 100, 98, 38, UiCol::CARD, UiCol::BORDER);
     tft.setTextDatum(MC_DATUM);
     tft.setTextColor(UiCol::YELLOW, UiCol::CARD);
     snprintf(buf, sizeof(buf), "%.1fV", setVoltage);
-    tft.drawString(buf, 108, 118, 4);
+    tft.drawString(buf, 108, 120, 4);
 
-    uiDrawCard(61, 140, 94, 38, UiCol::CARD, UiCol::BORDER);
+    uiDrawCard(59, 142, 98, 38, UiCol::CARD, UiCol::BORDER);
     tft.setTextColor(UiCol::CYAN, UiCol::CARD);
     snprintf(buf, sizeof(buf), "%.1fA", setCurrent);
-    tft.drawString(buf, 108, 160, 4);
+    tft.drawString(buf, 108, 162, 4);
 
     if (isCharging) {
-      uiDrawBtn2Line(216, 98, 100, 80, UiCol::BTN_RED, "DUNG SAC", "DANG CHAY");
+      uiDrawBtn2Line(214, 100, 102, 80, UiCol::BTN_RED, "DUNG SAC", "DANG CHAY");
     } else if (chargeCompleted) {
-      uiDrawBtn2Line(216, 98, 100, 80, UiCol::BTN_GREEN, "DA DAY!", "SAC LAI");
+      uiDrawBtn2Line(214, 100, 102, 80, UiCol::BTN_GREEN, "DA DAY!", "SAC LAI");
     } else {
-      uiDrawBtn2Line(216, 98, 100, 80, UiCol::BTN_GREEN, "BAT SAC", "SAN SANG");
+      uiDrawBtn2Line(214, 100, 102, 80, UiCol::BTN_GREEN, "BAT SAC", "SAN SANG");
     }
   }
 
-  tft.fillRect(2, 181, 316, 20, UiCol::BG);
+  tft.fillRect(2, 183, 316, 19, UiCol::BG);
   tft.setTextDatum(MC_DATUM);
   if (menuExitConfirmUntil > millis()) {
     tft.setTextColor(UiCol::RED_TXT, UiCol::BG);
-    tft.drawString("Bam 'THOAT' lan nua de dung & ve Menu!", 160, 191, 2);
+    tft.drawString("Bam 'THOAT' lan nua de dung & ve Menu!", 160, 192, 2);
   } else if (chargeCompleted) {
     tft.setTextColor(UiCol::GREEN_TXT, UiCol::BG);
     snprintf(buf, sizeof(buf), "HOAN TAT: %s", lastStopReason.substring(0, 24).c_str());
-    tft.drawString(buf, 160, 191, 2);
+    tft.drawString(buf, 160, 192, 2);
   } else if (isCharging) {
     if (thermalDerating) {
       tft.setTextColor(UiCol::ORANGE_TXT, UiCol::BG);
@@ -1246,177 +1583,296 @@ static void drawMainDynamic() {
       snprintf(buf, sizeof(buf), "DANG SAC | SOC:%d%% | Cat:%s %.1fA",
                targetSoc, autoCutoffEn ? "ON" : "OFF", cutoffCurrent);
     }
-    tft.drawString(buf, 160, 191, 2);
+    tft.drawString(buf, 160, 192, 2);
   } else if (lastStopReason.length() > 0) {
     tft.setTextColor(UiCol::ORANGE_TXT, UiCol::BG);
     snprintf(buf, sizeof(buf), "DUNG: %s", lastStopReason.substring(0, 28).c_str());
-    tft.drawString(buf, 160, 191, 2);
+    tft.drawString(buf, 160, 192, 2);
   } else {
     tft.setTextColor(UiCol::MUTED, UiCol::BG);
-    tft.drawString("Cham thanh tren xem 4G | MENU ve 4-in-1", 160, 191, 2);
+    snprintf(buf, sizeof(buf), "Quat:%d%% | Bao ve Cell:%.2fV | MENU: 4-in-1", fanCurrentPct, cellLimit);
+    tft.drawString(buf, 160, 192, 2);
   }
 }
 
-static void drawBmsDynamic() {
-  if (credUntilMs > millis()) return;
-  char buf[56];
-  tft.fillRect(4, 63, 312, 138, UiCol::BG);
+static void drawBmsPickerList() {
+  rebuildBmsPickList();
+  tft.fillRect(0, 60, SCREEN_W, 143, UiCol::BG);
 
-  if (!jkConnected) {
-    uiDrawCard(6, 66, 308, 130, UiCol::CARD, UiCol::BORDER);
+  if (bleScanRunning) {
+    uiDrawCard(10, 74, 300, 108, UiCol::CARD, UiCol::CYAN);
     tft.setTextDatum(MC_DATUM);
     tft.setTextColor(UiCol::YELLOW, UiCol::CARD);
-    if (bleConnectingNow || bleScanRunning) {
-      tft.drawString("Dang quet / ket noi Bluetooth...", 160, 108, 2);
-    } else if (jkAutoConnectPaused) {
-      tft.drawString("Da tam ngat BLE (nhuong App DT)", 160, 108, 2);
-    } else {
-      tft.drawString("Chua ket noi JK BMS Bluetooth", 160, 108, 2);
-    }
+    tft.drawString("DANG QUET BLUETOOTH JK BMS...", 160, 110, 2);
     tft.setTextColor(UiCol::MUTED, UiCol::CARD);
-    String errClean = jkLastErr;
-    errClean.replace("Đ", "D");
-    tft.drawString(errClean.length() > 0 ? errClean.substring(0, 36) : "Bam 'QUET' hoac 'PIN' de ket noi", 160, 142, 2);
+    tft.drawString("Cho ~3-4 giay de tim tat ca pin gan day", 160, 142, 2);
+    return;
+  }
+
+  if (bmsPickCount == 0) {
+    uiDrawCard(8, 68, 304, 124, UiCol::CARD, UiCol::BORDER);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(UiCol::YELLOW, UiCol::CARD);
+    tft.drawString("Chua co pin JK BMS trong danh sach", 160, 106, 2);
+    tft.setTextColor(UiCol::TEXT, UiCol::CARD);
+    tft.drawString("Bam nut 'QUET PIN' mau xanh o tren!", 160, 136, 2);
+    if (jkLastErr.length() > 0) {
+      tft.setTextColor(UiCol::ORANGE_TXT, UiCol::CARD);
+      tft.drawString(jkLastErr.substring(0, 36), 160, 164, 2);
+    }
+    return;
+  }
+
+  int totalPages = max(1, (bmsPickCount + 3) / 4);
+  if (bmsListPage >= totalPages) bmsListPage = 0;
+  int startIdx = bmsListPage * 4;
+
+  for (int r = 0; r < 4; r++) {
+    int idx = startIdx + r;
+    if (idx >= bmsPickCount) break;
+    const BmsPickEntry& it = bmsPick[idx];
+    int ry = 61 + r * 29;
+    bool isAct = jkConnected && it.mac.equalsIgnoreCase(jkMac);
+
+    uint16_t rowBg = isAct ? rgb565(10, 56, 40) : UiCol::CARD;
+    uint16_t rowBd = isAct ? UiCol::GREEN_TXT : (it.isJk ? UiCol::BORDER : UiCol::BTN_GRAY);
+    tft.fillRoundRect(4, ry, 312, 27, 5, rowBg);
+    tft.drawRoundRect(4, ry, 312, 27, 5, rowBd);
+
+    drawSignalBars(10, ry + 22, it.rssi);
+
+    tft.setTextDatum(ML_DATUM);
+    tft.setTextColor(it.isJk ? UiCol::TEXT : UiCol::MUTED, rowBg);
+    String dispName = it.name.substring(0, 17);
+    tft.drawString(dispName, 29, ry + 13, 2);
+
+    char rssiTxt[16];
+    if (it.rssi > -120) snprintf(rssiTxt, sizeof(rssiTxt), "%ddB", it.rssi);
+    else snprintf(rssiTxt, sizeof(rssiTxt), "Da luu");
+    tft.setTextDatum(MR_DATUM);
+    tft.setTextColor(it.rssi >= -80 ? UiCol::GREEN_TXT : UiCol::MUTED, rowBg);
+    tft.drawString(rssiTxt, 234, ry + 13, 2);
+
+    uiDrawBtn(239, ry + 3, 73, 21,
+              isAct ? UiCol::BTN_GREEN : UiCol::BTN_BLUE,
+              isAct ? "DANG NOI" : "CHON >", 2, UiCol::TEXT,
+              isAct ? UiCol::GREEN_TXT : UiCol::CYAN);
+  }
+
+  // Thanh phan trang hoac thong bao ket noi o day y=179..202
+  uiDrawBtn(4,   179, 68, 23, totalPages > 1 ? UiCol::BTN_GRAY : UiCol::NAV_IDLE, "< TRUOC", 2);
+  uiDrawBtn(248, 179, 68, 23, totalPages > 1 ? UiCol::BTN_GRAY : UiCol::NAV_IDLE, "TIEP >",  2);
+  tft.setTextDatum(MC_DATUM);
+  char pgBuf[40];
+  if (jkLastErr.length() > 0 && !jkConnected) {
+    tft.setTextColor(UiCol::ORANGE_TXT, UiCol::BG);
+    snprintf(pgBuf, sizeof(pgBuf), "%s", jkLastErr.substring(0, 22).c_str());
+  } else {
+    tft.setTextColor(UiCol::YELLOW, UiCol::BG);
+    snprintf(pgBuf, sizeof(pgBuf), "Trang %d/%d (%d pin)", bmsListPage + 1, totalPages, bmsPickCount);
+  }
+  tft.drawString(pgBuf, 160, 190, 2);
+}
+
+static void drawBmsDynamic() {
+  if (bmsShowList || !jkConnected) {
+    drawBmsPickerList();
     jkDataDirty = false;
     return;
   }
+
+  char buf[56];
+  tft.fillRect(0, 60, SCREEN_W, 143, UiCol::BG);
 
   int totalCells = min((int)jkCellCount, 32);
   int totalPages = max(1, (totalCells + 11) / 12);
   if (bmsCellPage >= totalPages) bmsCellPage = 0;
 
-  uiDrawCard(4, 64, 312, 42, UiCol::CARD, UiCol::GREEN_TXT);
+  // Khung tong quan Pin + Bieu tuong dung luong truc quan
+  uiDrawCard(4, 61, 312, 46, UiCol::CARD, UiCol::GREEN_TXT);
+  drawBatteryGaugeIcon(9, 66, 58, 36, jkSoc);
+
   tft.setTextDatum(ML_DATUM);
-  uint16_t socCol = (jkSoc >= 50) ? UiCol::GREEN_TXT : (jkSoc >= 20 ? UiCol::YELLOW : UiCol::RED_TXT);
-  tft.setTextColor(socCol, UiCol::CARD);
-  snprintf(buf, sizeof(buf), "%d%%", jkSoc);
-  tft.drawString(buf, 10, 85, 4);
+  tft.setTextColor(UiCol::YELLOW, UiCol::CARD);
+  String shortName = jkName.substring(0, 11);
+  tft.drawString(shortName, 76, 73, 2);
 
+  tft.setTextDatum(MR_DATUM);
   tft.setTextColor(UiCol::TEXT, UiCol::CARD);
-  snprintf(buf, sizeof(buf), "%.2fV %.1fA dV:%.0fmV", jkPackV, jkPackI, jkDeltaMv);
-  tft.drawString(buf, 82, 74, 2);
+  snprintf(buf, sizeof(buf), "%.2fV  %+.1fA", jkPackV, jkPackI);
+  tft.drawString(buf, 310, 73, 2);
 
+  tft.setTextDatum(ML_DATUM);
+  uint16_t dvCol = (jkDeltaMv < 15.0f) ? UiCol::GREEN_TXT : (jkDeltaMv < 40.0f ? UiCol::YELLOW : UiCol::RED_TXT);
+  tft.setTextColor(dvCol, UiCol::CARD);
+  snprintf(buf, sizeof(buf), "dV:%.0fmV", jkDeltaMv);
+  tft.drawString(buf, 76, 95, 2);
+
+  tft.setTextDatum(MR_DATUM);
   tft.setTextColor(UiCol::CYAN, UiCol::CARD);
-  snprintf(buf, sizeof(buf), "MOS:%.0fC T:%.0f/%.0fC [Trang %d/%d]",
-           jkMosTemp, jkTemp1, jkTemp2, bmsCellPage + 1, totalPages);
-  tft.drawString(buf, 82, 94, 2);
+  snprintf(buf, sizeof(buf), "T:%.0fC MOS:%.0fC [%d/%d]",
+           jkTemp1, jkMosTemp, bmsCellPage + 1, totalPages);
+  tft.drawString(buf, 310, 95, 2);
 
-  uiDrawCard(4, 109, 312, 91, UiCol::CARD, UiCol::BORDER);
-  int startIdx = bmsCellPage * 12;
-  for (int i = 0; i < 12; i++) {
-    int idx = startIdx + i;
-    if (idx >= totalCells) break;
-    int col = i % 3;
-    int row = i / 3;
-    int x = 10 + col * 102;
-    int y = 121 + row * 21;
+  // Luoi 12 o cell bo goc truc quan (3 cot x 4 hang)
+  if (totalCells == 0) {
+    uiDrawCard(4, 110, 312, 91, UiCol::CARD, UiCol::BORDER);
+    tft.setTextDatum(MC_DATUM);
+    tft.setTextColor(UiCol::YELLOW, UiCol::CARD);
+    tft.drawString("Dang doc dien ap cac cell tu JK BMS...", 160, 155, 2);
+  } else {
+    int startIdx = bmsCellPage * 12;
+    for (int i = 0; i < 12; i++) {
+      int idx = startIdx + i;
+      if (idx >= totalCells) break;
+      int col = i % 3;
+      int row = i / 3;
+      int cx = 4 + col * 105;
+      int cy = 110 + row * 23;
 
-    uint16_t cCol = UiCol::TEXT;
-    if (jkDeltaMv >= 2.0f) {
-      if ((idx + 1) == jkMaxPos) cCol = UiCol::RED_TXT;
-      else if ((idx + 1) == jkMinPos) cCol = UiCol::CYAN;
+      bool isMax = (jkDeltaMv >= 2.0f && (idx + 1) == jkMaxPos);
+      bool isMin = (jkDeltaMv >= 2.0f && (idx + 1) == jkMinPos);
+      uint16_t cBg = isMax ? rgb565(64, 16, 26) : (isMin ? rgb565(12, 48, 70) : UiCol::CARD);
+      uint16_t cBd = isMax ? UiCol::RED_TXT : (isMin ? UiCol::CYAN : UiCol::BORDER);
+      uint16_t vFg = isMax ? UiCol::RED_TXT : (isMin ? UiCol::CYAN : UiCol::TEXT);
+
+      tft.fillRoundRect(cx, cy, 102, 21, 4, cBg);
+      tft.drawRoundRect(cx, cy, 102, 21, 4, cBd);
+
+      tft.setTextDatum(ML_DATUM);
+      tft.setTextColor(UiCol::MUTED, cBg);
+      snprintf(buf, sizeof(buf), "%02d", jkCellNum[idx]);
+      tft.drawString(buf, cx + 5, cy + 10, 2);
+
+      tft.setTextDatum(MR_DATUM);
+      tft.setTextColor(vFg, cBg);
+      snprintf(buf, sizeof(buf), "%.3fV", jkCells[idx]);
+      tft.drawString(buf, cx + 97, cy + 10, 2);
     }
-
-    tft.setTextDatum(ML_DATUM);
-    tft.setTextColor(cCol, UiCol::CARD);
-    snprintf(buf, sizeof(buf), "%02d:%.3f", jkCellNum[idx], jkCells[idx]);
-    tft.drawString(buf, x, y, 2);
   }
   jkDataDirty = false;
 }
 
 static void drawBmsTab() {
-  tft.fillRect(0, 26, SCREEN_W, 177, UiCol::BG);
-  uiDrawBtn(4,   29, 74, 32, UiCol::BTN_BLUE, "QUET", 2);
-  char swLbl[20];
-  if (savedBmsCount > 0 && activeBmsIdx >= 0 && activeBmsIdx < savedBmsCount) {
-    snprintf(swLbl, sizeof(swLbl), "PIN %d/%d", activeBmsIdx + 1, savedBmsCount);
+  rebuildBmsPickList();
+  tft.fillRect(0, 25, SCREEN_W, 179, UiCol::BG);
+  uiDrawBtn(4,   27, 92, 31, UiCol::BTN_BLUE, "QUET PIN", 2);
+
+  char modeLbl[20];
+  if (bmsShowList || !jkConnected) {
+    snprintf(modeLbl, sizeof(modeLbl), "XEM CELL");
+    uiDrawBtn(100, 27, 98, 31, jkConnected ? UiCol::BTN_GREEN : UiCol::BTN_GRAY, modeLbl, 2);
   } else {
-    snprintf(swLbl, sizeof(swLbl), "PIN(%d)", savedBmsCount);
+    snprintf(modeLbl, sizeof(modeLbl), "DS PIN(%d)", bmsPickCount);
+    uiDrawBtn(100, 27, 98, 31, UiCol::BTN_TEAL, modeLbl, 2);
   }
-  uiDrawBtn(82,  29, 82, 32, jkConnected ? UiCol::BTN_GREEN : UiCol::BTN_ORANGE, swLbl, 2);
-  uiDrawBtn(168, 29, 80, 32, jkAutoConnectPaused ? UiCol::BTN_TEAL : UiCol::BTN_RED,
+
+  uiDrawBtn(202, 27, 68, 31, jkAutoConnectPaused ? UiCol::BTN_TEAL : UiCol::BTN_RED,
             jkAutoConnectPaused ? "MO BLE" : "NHA BLE", 2);
-  uiDrawBtn(252, 29, 64, 32, UiCol::BTN_PURPLE, jk32sMode ? "32S" : "24S", 2);
+  uiDrawBtn(274, 27, 42, 31, UiCol::BTN_PURPLE, jk32sMode ? "32S" : "24S", 2);
   drawBmsDynamic();
 }
 
+static void draw4gInfoModal() {
+  tft.fillRect(0, 25, SCREEN_W, 179, UiCol::BG);
+  uiDrawCard(8, 30, 304, 168, UiCol::CARD, UiCol::CYAN);
+  tft.setTextDatum(MC_DATUM);
+  tft.setTextColor(UiCol::YELLOW, UiCol::CARD);
+  tft.drawString("THONG TIN KET NOI WEB & 4G", 160, 46, 2);
+
+  tft.setTextDatum(ML_DATUM);
+  tft.setTextColor(UiCol::TEXT, UiCol::CARD);
+  String ipStr = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : WiFi.softAPIP().toString();
+  tft.drawString("Web IP:  http://" + ipStr, 18, 74, 2);
+  tft.setTextColor(UiCol::GREEN_TXT, UiCol::CARD);
+  tft.drawString("4G Key:  " + mqttKey, 18, 98, 2);
+  tft.setTextColor(UiCol::CYAN, UiCol::CARD);
+  tft.drawString("Ma ky:   " + mqttSecret, 18, 122, 2);
+  tft.setTextColor(UiCol::MUTED, UiCol::CARD);
+  tft.drawString("TK Web:  admin / " + (webPw.length() ? webPw : "(Mo)"), 18, 146, 2);
+
+  uiDrawBtn(80, 162, 160, 30, UiCol::BTN_BLUE, "DONG BANG NAY", 2);
+}
+
 static void drawSettingsTab() {
-  tft.fillRect(0, 26, SCREEN_W, 177, UiCol::BG);
+  if (show4gModal) {
+    draw4gInfoModal();
+    return;
+  }
+  tft.fillRect(0, 25, SCREEN_W, 179, UiCol::BG);
   char buf[36];
 
   if (settingsPage == 0) {
-    // TRANG 1/2: Chon nhanh he pin & cai dat tu ngat
-    uiDrawBtn(4,   30, 101, 36, UiCol::BTN_TEAL, "13S 54.6V", 2);
-    uiDrawBtn(109, 30, 101, 36, UiCol::BTN_TEAL, "14S 58.5V", 2);
-    uiDrawBtn(214, 30, 102, 36, UiCol::BTN_TEAL, "16S LFP",   2);
+    uiDrawBtn(4,   29, 101, 36, UiCol::BTN_TEAL, "13S 54.6V", 2);
+    uiDrawBtn(109, 29, 101, 36, UiCol::BTN_TEAL, "14S 58.5V", 2);
+    uiDrawBtn(214, 29, 102, 36, UiCol::BTN_TEAL, "16S LFP",   2);
 
-    uiDrawCard(4, 72, 312, 36, UiCol::CARD, UiCol::BORDER);
+    uiDrawCard(4, 71, 312, 36, UiCol::CARD, UiCol::BORDER);
     tft.setTextDatum(ML_DATUM);
     tft.setTextColor(UiCol::YELLOW, UiCol::CARD);
     snprintf(buf, sizeof(buf), "Cat: %.1fA", cutoffCurrent);
-    tft.drawString(buf, 10, 90, 2);
-    uiDrawBtn(136, 74, 52, 32, UiCol::BTN_GRAY, "-", 2);
-    uiDrawBtn(192, 74, 52, 32, UiCol::BTN_GRAY, "+", 2);
-    uiDrawBtn(248, 74, 64, 32, autoCutoffEn ? UiCol::BTN_GREEN : UiCol::BTN_RED,
+    tft.drawString(buf, 10, 89, 2);
+    uiDrawBtn(136, 73, 52, 32, UiCol::BTN_GRAY, "-", 2);
+    uiDrawBtn(192, 73, 52, 32, UiCol::BTN_GRAY, "+", 2);
+    uiDrawBtn(248, 73, 64, 32, autoCutoffEn ? UiCol::BTN_GREEN : UiCol::BTN_RED,
               autoCutoffEn ? "ON" : "OFF", 2);
 
-    uiDrawCard(4, 114, 312, 36, UiCol::CARD, UiCol::BORDER);
+    uiDrawCard(4, 113, 312, 36, UiCol::CARD, UiCol::BORDER);
     tft.setTextDatum(ML_DATUM);
     tft.setTextColor(UiCol::GREEN_TXT, UiCol::CARD);
     snprintf(buf, sizeof(buf), "SOC: %d%%", targetSoc);
-    tft.drawString(buf, 10, 132, 2);
-    uiDrawBtn(136, 116, 52, 32, UiCol::BTN_GRAY, "-", 2);
-    uiDrawBtn(192, 116, 52, 32, UiCol::BTN_GRAY, "+", 2);
+    tft.drawString(buf, 10, 131, 2);
+    uiDrawBtn(136, 115, 52, 32, UiCol::BTN_GRAY, "-", 2);
+    uiDrawBtn(192, 115, 52, 32, UiCol::BTN_GRAY, "+", 2);
     char tmrLbl[12];
     if (maxChargeHours == 0) snprintf(tmrLbl, sizeof(tmrLbl), "14h");
     else snprintf(tmrLbl, sizeof(tmrLbl), "%dh", maxChargeHours);
-    uiDrawBtn(248, 116, 64, 32, UiCol::BTN_PURPLE, tmrLbl, 2);
+    uiDrawBtn(248, 115, 64, 32, UiCol::BTN_PURPLE, tmrLbl, 2);
 
-    uiDrawBtn(4,   158, 152, 38, UiCol::BTN_GREEN, "LUU CAI DAT",  2);
-    uiDrawBtn(162, 158, 154, 38, UiCol::BTN_BLUE,  "TRANG 2/2 >>", 2);
+    uiDrawBtn(4,   156, 152, 38, UiCol::BTN_GREEN, "LUU CAI DAT",  2);
+    uiDrawBtn(162, 156, 154, 38, UiCol::BTN_BLUE,  "TRANG 2/2 >>", 2);
   } else {
-    // TRANG 2/2: Quat PWM, Bao ve Cell, Tu khoi dong & Tien ich he thong
-    uiDrawCard(4, 30, 312, 36, UiCol::CARD, UiCol::BORDER);
+    uiDrawCard(4, 29, 312, 36, UiCol::CARD, UiCol::BORDER);
     tft.setTextDatum(ML_DATUM);
     tft.setTextColor(UiCol::CYAN, UiCol::CARD);
     snprintf(buf, sizeof(buf), "Quat: %d%%", fanCurrentPct);
-    tft.drawString(buf, 10, 48, 2);
-    uiDrawBtn(136, 32, 52, 32, UiCol::BTN_GRAY, "-", 2);
-    uiDrawBtn(192, 32, 52, 32, UiCol::BTN_GRAY, "+", 2);
-    uiDrawBtn(248, 32, 64, 32, fanAutoMode ? UiCol::BTN_BLUE : UiCol::BTN_ORANGE,
+    tft.drawString(buf, 10, 47, 2);
+    uiDrawBtn(136, 31, 52, 32, UiCol::BTN_GRAY, "-", 2);
+    uiDrawBtn(192, 31, 52, 32, UiCol::BTN_GRAY, "+", 2);
+    uiDrawBtn(248, 31, 64, 32, fanAutoMode ? UiCol::BTN_BLUE : UiCol::BTN_ORANGE,
               fanAutoMode ? "AUTO" : "TAY", 2);
 
     char clBtn[18], slpBtn[18];
     snprintf(clBtn,  sizeof(clBtn),  "CELL:%.2f", cellLimit);
     snprintf(slpBtn, sizeof(slpBtn), "NGHI:%s", sleepLabels[sleepPresetIdx]);
     bool autoZ = getAutoBootZte();
-    uiDrawBtn(4,   72, 101, 36, UiCol::BTN_PURPLE, clBtn,  2);
-    uiDrawBtn(109, 72, 101, 36, UiCol::BTN_TEAL,   slpBtn, 2);
-    uiDrawBtn(214, 72, 102, 36, autoZ ? UiCol::BTN_GREEN : UiCol::BTN_GRAY,
+    uiDrawBtn(4,   71, 101, 36, UiCol::BTN_PURPLE, clBtn,  2);
+    uiDrawBtn(109, 71, 101, 36, UiCol::BTN_TEAL,   slpBtn, 2);
+    uiDrawBtn(214, 71, 102, 36, autoZ ? UiCol::BTN_GREEN : UiCol::BTN_GRAY,
               autoZ ? "KD:SAC ZTE" : "KD:MENU", 2);
 
-    uiDrawBtn(4,   114, 101, 36, UiCol::BTN_BLUE,   "CAN CAM",    2);
-    uiDrawBtn(109, 114, 101, 36, UiCol::BTN_RED,    "TAT MAN",    2);
-    uiDrawBtn(214, 114, 102, 36, UiCol::BTN_ORANGE, "UPDATE OTA", 2);
+    uiDrawBtn(4,   113, 76, 36, UiCol::BTN_BLUE,   "CAN CAM", 2);
+    uiDrawBtn(84,  113, 74, 36, UiCol::BTN_RED,    "TAT MAN", 2);
+    uiDrawBtn(162, 113, 76, 36, UiCol::BTN_TEAL,   "MA 4G",   2);
+    uiDrawBtn(242, 113, 74, 36, UiCol::BTN_ORANGE, "OTA",     2);
 
-    uiDrawBtn(4,   158, 152, 38, UiCol::BTN_BLUE,  "<< TRANG 1/2", 2);
-    uiDrawBtn(162, 158, 154, 38, UiCol::BTN_GREEN, "LUU CAI DAT",  2);
+    uiDrawBtn(4,   156, 152, 38, UiCol::BTN_BLUE,  "<< TRANG 1/2", 2);
+    uiDrawBtn(162, 156, 154, 38, UiCol::BTN_GREEN, "LUU CAI DAT",  2);
   }
 }
 
 static void drawHistoryTab() {
-  tft.fillRect(0, 26, SCREEN_W, 177, UiCol::BG);
+  tft.fillRect(0, 25, SCREEN_W, 179, UiCol::BG);
   char buf[56];
 
-  uiDrawCard(4, 29, 206, 34, UiCol::CARD, UiCol::BORDER);
+  uiDrawCard(4, 28, 206, 34, UiCol::CARD, UiCol::BORDER);
   tft.setTextDatum(ML_DATUM);
   tft.setTextColor(UiCol::YELLOW, UiCol::CARD);
   snprintf(buf, sizeof(buf), "Tong:%lu | %.2fkWh", (unsigned long)totalCycles, totalKwh);
-  tft.drawString(buf, 10, 46, 2);
-  uiDrawBtn(214, 29, 102, 34, UiCol::BTN_RED, "XOA L.SU", 2);
+  tft.drawString(buf, 10, 45, 2);
+  uiDrawBtn(214, 28, 102, 34, UiCol::BTN_RED, "XOA L.SU", 2);
 
-  uiDrawCard(4, 67, 312, 132, UiCol::CARD, UiCol::BORDER);
+  uiDrawCard(4, 66, 312, 134, UiCol::CARD, UiCol::BORDER);
   if (historyCount == 0) {
     tft.setTextDatum(MC_DATUM);
     tft.setTextColor(UiCol::MUTED, UiCol::CARD);
@@ -1424,7 +1880,7 @@ static void drawHistoryTab() {
   } else {
     int showN = min(historyCount, 5);
     for (int i = 0; i < showN; i++) {
-      int y = 82 + i * 24;
+      int y = 81 + i * 24;
       snprintf(buf, sizeof(buf), "#%lu: %.1fAh %.0fWh %lup [%s]",
                (unsigned long)history[i].cycleNo, history[i].ah, history[i].wh,
                (unsigned long)(history[i].durationSec / 60),
@@ -1437,8 +1893,7 @@ static void drawHistoryTab() {
 }
 
 static void drawCanLogList() {
-  if (credUntilMs > millis()) return;
-  uiDrawCard(4, 67, 312, 132, UiCol::CARD, UiCol::BORDER);
+  uiDrawCard(4, 66, 312, 134, UiCol::CARD, UiCol::BORDER);
   if (canLogCount == 0) {
     tft.setTextDatum(MC_DATUM);
     tft.setTextColor(UiCol::YELLOW, UiCol::CARD);
@@ -1463,12 +1918,12 @@ static void drawCanLogList() {
 }
 
 static void drawCanTab() {
-  tft.fillRect(0, 26, SCREEN_W, 177, UiCol::BG);
-  uiDrawBtn(4,   29, 74, 34, UiCol::BTN_PURPLE, canBaudLabels[canBaudIdx], 2);
-  uiDrawBtn(82,  29, 90, 34, UiCol::BTN_TEAL,   canPinSwap ? "CN1:27/22" : "CN1:22/27", 2);
-  uiDrawBtn(176, 29, 72, 34, canLogPaused ? UiCol::BTN_GREEN : UiCol::BTN_ORANGE,
+  tft.fillRect(0, 25, SCREEN_W, 179, UiCol::BG);
+  uiDrawBtn(4,   28, 74, 34, UiCol::BTN_PURPLE, canBaudLabels[canBaudIdx], 2);
+  uiDrawBtn(82,  28, 90, 34, UiCol::BTN_TEAL,   canPinSwap ? "CN1:27/22" : "CN1:22/27", 2);
+  uiDrawBtn(176, 28, 72, 34, canLogPaused ? UiCol::BTN_GREEN : UiCol::BTN_ORANGE,
             canLogPaused ? "CHAY" : "DUNG", 2);
-  uiDrawBtn(252, 29, 64, 34, UiCol::BTN_RED, "XOA", 2);
+  uiDrawBtn(252, 28, 64, 34, UiCol::BTN_RED, "XOA", 2);
   drawCanLogList();
 }
 
@@ -1476,20 +1931,24 @@ static void renderCurrentTab() {
   mainUiDirty = true;
   drawHeaderAndTabs();
   if (currentTab == TAB_MAIN) {
-    tft.fillRect(0, 26, SCREEN_W, 177, UiCol::BG);
-    uiDrawCard(4,   29, 100, 44, UiCol::CARD, UiCol::BORDER);
-    uiDrawCard(108, 29, 100, 44, UiCol::CARD, UiCol::BORDER);
-    uiDrawCard(212, 29, 104, 44, UiCol::CARD, UiCol::BORDER);
+    tft.fillRect(0, 25, SCREEN_W, 179, UiCol::BG);
+    uiDrawCard(4,   27, 100, 45, UiCol::CARD, UiCol::BORDER);
+    tft.fillRect(10, 27, 88, 3, UiCol::GREEN_TXT);
+    uiDrawCard(108, 27, 100, 45, UiCol::CARD, UiCol::BORDER);
+    tft.fillRect(114, 27, 88, 3, UiCol::CYAN);
+    uiDrawCard(212, 27, 104, 45, UiCol::CARD, UiCol::BORDER);
+    tft.fillRect(218, 27, 92, 3, UiCol::YELLOW);
+
     tft.setTextColor(UiCol::MUTED, UiCol::CARD);
     tft.setTextDatum(MC_DATUM);
-    tft.drawString("AP THUC",       54,  36, 1);
+    tft.drawString("DIEN AP RA",    54,  36, 1);
     tft.drawString("DONG THUC",     158, 36, 1);
     tft.drawString("CS & NHIET DO", 264, 36, 1);
 
-    uiDrawBtn(4,   98,  54, 38, UiCol::BTN_GRAY, "-0.5", 2);
-    uiDrawBtn(158, 98,  54, 38, UiCol::BTN_GRAY, "+0.5", 2);
-    uiDrawBtn(4,   140, 54, 38, UiCol::BTN_GRAY, "-1A",  2);
-    uiDrawBtn(158, 140, 54, 38, UiCol::BTN_GRAY, "+1A",  2);
+    uiDrawBtn(4,   100, 52, 38, UiCol::CARD2,    "-0.5", 2);
+    uiDrawBtn(160, 100, 50, 38, UiCol::BTN_BLUE, "+0.5", 2);
+    uiDrawBtn(4,   142, 52, 38, UiCol::CARD2,    "-1A",  2);
+    uiDrawBtn(160, 142, 50, 38, UiCol::BTN_BLUE, "+1A",  2);
     drawMainDynamic();
   } else if (currentTab == TAB_BMS) {
     drawBmsTab();
@@ -1502,17 +1961,7 @@ static void renderCurrentTab() {
   }
 }
 
-// ================= CAM UNG CHONG NHAY DUP & HO TRO GIU NUT TANG/GIAM =================
-static void showCredentialsOverlay() {
-  uiDrawCard(2, 2, 316, 46, UiCol::HEADER, UiCol::CYAN);
-  tft.setTextDatum(ML_DATUM);
-  tft.setTextColor(UiCol::YELLOW, UiCol::HEADER);
-  tft.drawString("4G Key: " + mqttKey, 10, 15, 2);
-  tft.setTextColor(UiCol::CYAN, UiCol::HEADER);
-  tft.drawString("Ma ky:  " + mqttSecret + "  |  Web: " + (webPw.length() ? webPw : "Mo"), 10, 35, 2);
-  credUntilMs = millis() + 8000UL;
-}
-
+// ================= CAM UNG CHONG NHAY DUP & CHON PIN TRUC QUAN =================
 static void handleTouch() {
   int x = 0, y = 0;
   if (!CydTouch::pollTap(x, y, true)) return;
@@ -1526,26 +1975,11 @@ static void handleTouch() {
     return;
   }
 
-  if (credUntilMs > millis()) {
-    if (!isRepeat) {
-      credUntilMs = 0;
-      CydTouch::lockUntilRelease();
-      renderCurrentTab();
-    }
-    return;
-  }
-
-  if (y < 27) {
-    if (!isRepeat) {
-      CydTouch::lockUntilRelease();
-      showCredentialsOverlay();
-    }
-    return;
-  }
-
-  if (y >= 203) {
+  // Thanh tab duoi cung y >= 204
+  if (y >= 204) {
     if (isRepeat) return;
     CydTouch::lockUntilRelease();
+    show4gModal = false;
     if (x >= 266) {
       if (!isCharging || menuExitConfirmUntil > millis()) {
         safeSwitchBootMode(BOOT_FORCE_MENU, "CHUYEN VE MENU");
@@ -1563,18 +1997,30 @@ static void handleTouch() {
     else if (x < 160) nextTab = TAB_SETTINGS;
     else if (x < 213) nextTab = TAB_HISTORY;
     else nextTab = TAB_CAN;
-    if (nextTab != currentTab) { currentTab = nextTab; renderCurrentTab(); }
-    else drawHeaderAndTabs();
+    if (nextTab != currentTab) {
+      currentTab = nextTab;
+      if (currentTab == TAB_BMS && !jkConnected) bmsShowList = true;
+      renderCurrentTab();
+    } else {
+      drawHeaderAndTabs();
+    }
     return;
   }
 
   if (currentTab == TAB_MAIN) {
     bool changedVI = false;
-    if (inBox(x, y, 4, 98, 54, 38))        { setVoltage = max(42.0f, setVoltage - 0.5f); mainUiDirty = true; changedVI = true; }
-    else if (inBox(x, y, 158, 98, 54, 38)) { setVoltage = min(58.5f, setVoltage + 0.5f); mainUiDirty = true; changedVI = true; }
-    else if (inBox(x, y, 4, 140, 54, 38))  { setCurrent = max(5.0f,  setCurrent - 1.0f); mainUiDirty = true; changedVI = true; }
-    else if (inBox(x, y, 158, 140, 54, 38)){ setCurrent = min(75.0f, setCurrent + 1.0f); mainUiDirty = true; changedVI = true; }
-    else if (!isRepeat && inBox(x, y, 216, 98, 100, 80)) {
+    if (!isRepeat && inBox(x, y, 4, 74, 312, 24)) {
+      CydTouch::lockUntilRelease();
+      currentTab = TAB_BMS;
+      if (!jkConnected) bmsShowList = true;
+      renderCurrentTab();
+      return;
+    }
+    if (inBox(x, y, 4, 100, 52, 38))        { setVoltage = max(42.0f, setVoltage - 0.5f); mainUiDirty = true; changedVI = true; }
+    else if (inBox(x, y, 160, 100, 50, 38)) { setVoltage = min(58.5f, setVoltage + 0.5f); mainUiDirty = true; changedVI = true; }
+    else if (inBox(x, y, 4, 142, 52, 38))   { setCurrent = max(5.0f,  setCurrent - 1.0f); mainUiDirty = true; changedVI = true; }
+    else if (inBox(x, y, 160, 142, 50, 38)) { setCurrent = min(75.0f, setCurrent + 1.0f); mainUiDirty = true; changedVI = true; }
+    else if (!isRepeat && inBox(x, y, 214, 100, 102, 80)) {
       CydTouch::lockUntilRelease();
       if (isCharging) stopCharging(false, "DUNG TREN MAN HINH");
       else startCharging();
@@ -1586,22 +2032,29 @@ static void handleTouch() {
   }
   else if (currentTab == TAB_BMS) {
     if (isRepeat) return;
-    if (y >= 28 && y <= 62) {
-      if (x <= 80) {
-        uiDrawBtn(4, 29, 74, 32, UiCol::BTN_ORANGE, "QUET..", 2);
+    CydTouch::lockUntilRelease();
+
+    // Hang nut tren cung y = 25..59
+    if (y >= 25 && y <= 59) {
+      if (x <= 98) {
+        bmsShowList = true;
+        bmsListPage = 0;
         jkAutoConnectPaused = false;
+        bleScanRunning = true;
+        uiDrawBtn(4, 27, 92, 31, UiCol::BTN_ORANGE, "DANG QUET", 2);
+        drawBmsPickerList();
         jkNeedScan = true;
-      } else if (x <= 166) {
-        if (savedBmsCount > 0) {
-          int nextIdx = (activeBmsIdx + 1) % savedBmsCount;
-          uiDrawBtn(82, 29, 82, 32, UiCol::BTN_ORANGE, "NOI...", 2);
-          jkAutoConnectPaused = false;
-          reqSwitchBms = nextIdx;
+      } else if (x <= 200) {
+        if (bmsShowList) {
+          if (jkConnected) bmsShowList = false;
+        } else {
+          bmsShowList = true;
         }
-      } else if (x <= 250) {
+        drawBmsTab();
+      } else if (x <= 272) {
         if (jkAutoConnectPaused) {
           jkAutoConnectPaused = false;
-          jkLastErr = "Dang ket noi lai BLE...";
+          jkLastErr = "Dang ket noi lai...";
           if (jkMac.length() >= 11) {
             reqConnectMac  = jkMac;
             reqConnectType = jkAddrType;
@@ -1622,7 +2075,49 @@ static void handleTouch() {
         saveSettings();
         drawBmsTab();
       }
-    } else if (jkConnected && y >= 64) {
+      return;
+    }
+
+    // Khu vuc danh sach chon Pin JK BMS (4 dong to + chuyen trang)
+    if (bmsShowList || !jkConnected) {
+      rebuildBmsPickList();
+      int totalPages = max(1, (bmsPickCount + 3) / 4);
+      if (y >= 178) {
+        if (x <= 80 && totalPages > 1) {
+          bmsListPage = (bmsListPage - 1 + totalPages) % totalPages;
+          drawBmsPickerList();
+        } else if (x >= 240 && totalPages > 1) {
+          bmsListPage = (bmsListPage + 1) % totalPages;
+          drawBmsPickerList();
+        }
+        return;
+      }
+      if (y >= 61 && y <= 177 && bmsPickCount > 0) {
+        int row = (y - 61) / 29;
+        int idx = bmsListPage * 4 + row;
+        if (row >= 0 && row < 4 && idx < bmsPickCount) {
+          const BmsPickEntry& sel = bmsPick[idx];
+          int ry = 61 + row * 29;
+          uiDrawBtn(4, ry, 312, 27, UiCol::BTN_ORANGE, ("DANG NOI: " + sel.name.substring(0, 16)).c_str(), 2);
+
+          jkMac               = sel.mac;
+          jkAddrType          = sel.addrType;
+          jkName              = (sel.name != "(Khong ten)" && sel.name.length() > 0) ? sel.name : sel.mac;
+          jkAutoConnectPaused = false;
+          saveJkMac();
+          upsertSavedBms(jkName, jkMac, jkAddrType, jk32sMode);
+
+          reqConnectMac  = jkMac;
+          reqConnectType = jkAddrType;
+          reqConnectName = jkName;
+          reqConnectBle  = true;
+        }
+      }
+      return;
+    }
+
+    // Dang xem Cell Live -> cham vung duoi de lat trang cell 1..12 / 13..24 / 25..32
+    if (jkConnected && y >= 61) {
       int totalCells = min((int)jkCellCount, 32);
       int totalPages = max(1, (totalCells + 11) / 12);
       bmsCellPage = (bmsCellPage + 1) % totalPages;
@@ -1630,8 +2125,16 @@ static void handleTouch() {
     }
   }
   else if (currentTab == TAB_SETTINGS) {
+    if (show4gModal) {
+      if (!isRepeat) {
+        show4gModal = false;
+        CydTouch::lockUntilRelease();
+        drawSettingsTab();
+      }
+      return;
+    }
     if (settingsPage == 0) {
-      if (!isRepeat && y >= 28 && y <= 67) {
+      if (!isRepeat && y >= 27 && y <= 66) {
         CydTouch::lockUntilRelease();
         if (x <= 106)      { setVoltage = 54.6f; setCurrent = 15.0f; cellLimit = 4.25f; }
         else if (x <= 212) { setVoltage = 58.5f; setCurrent = 15.0f; cellLimit = 4.25f; }
@@ -1641,15 +2144,15 @@ static void handleTouch() {
         renderCurrentTab();
         return;
       }
-      if (y >= 72 && y <= 108) {
-        if (inBox(x, y, 136, 72, 54, 36))      cutoffCurrent = max(0.5f, cutoffCurrent - 0.5f);
-        else if (inBox(x, y, 192, 72, 54, 36)) cutoffCurrent = min(15.0f, cutoffCurrent + 0.5f);
+      if (y >= 71 && y <= 107) {
+        if (inBox(x, y, 136, 71, 54, 36))      cutoffCurrent = max(0.5f, cutoffCurrent - 0.5f);
+        else if (inBox(x, y, 192, 71, 54, 36)) cutoffCurrent = min(15.0f, cutoffCurrent + 0.5f);
         else if (!isRepeat && x >= 248)        autoCutoffEn = !autoCutoffEn;
         else return;
         drawSettingsTab();
-      } else if (y >= 114 && y <= 150) {
-        if (inBox(x, y, 136, 114, 54, 36))      targetSoc = max(50, targetSoc - 5);
-        else if (inBox(x, y, 192, 114, 54, 36)) targetSoc = min(100, targetSoc + 5);
+      } else if (y >= 113 && y <= 149) {
+        if (inBox(x, y, 136, 113, 54, 36))      targetSoc = max(50, targetSoc - 5);
+        else if (inBox(x, y, 192, 113, 54, 36)) targetSoc = min(100, targetSoc + 5);
         else if (!isRepeat && x >= 248) {
           const int hSteps[5] = { 0, 3, 5, 8, 12 };
           int nxt = 0;
@@ -1657,11 +2160,11 @@ static void handleTouch() {
           maxChargeHours = nxt;
         } else return;
         drawSettingsTab();
-      } else if (!isRepeat && y >= 156 && y <= 198) {
+      } else if (!isRepeat && y >= 154 && y <= 198) {
         CydTouch::lockUntilRelease();
         if (x < 159) {
           saveSettings();
-          uiDrawBtn(4, 158, 152, 38, UiCol::BTN_BLUE, "DA LUU OK!", 2);
+          uiDrawBtn(4, 156, 152, 38, UiCol::BTN_BLUE, "DA LUU OK!", 2);
           delay(220);
           drawSettingsTab();
         } else {
@@ -1670,14 +2173,14 @@ static void handleTouch() {
         }
       }
     } else {
-      if (y >= 30 && y <= 66) {
-        if (inBox(x, y, 136, 30, 54, 36))      { fanAutoMode = false; fanManualPct = max(0, fanManualPct - 10); }
-        else if (inBox(x, y, 192, 30, 54, 36)) { fanAutoMode = false; fanManualPct = min(100, fanManualPct + 10); }
+      if (y >= 29 && y <= 65) {
+        if (inBox(x, y, 136, 29, 54, 36))      { fanAutoMode = false; fanManualPct = max(0, fanManualPct - 10); }
+        else if (inBox(x, y, 192, 29, 54, 36)) { fanAutoMode = false; fanManualPct = min(100, fanManualPct + 10); }
         else if (!isRepeat && x >= 248)        fanAutoMode = !fanAutoMode;
         else return;
         updateFanSpeed();
         drawSettingsTab();
-      } else if (!isRepeat && y >= 72 && y <= 108) {
+      } else if (!isRepeat && y >= 71 && y <= 107) {
         if (x <= 106) {
           const float clPresets[4] = { 3.65f, 3.70f, 4.20f, 4.25f };
           int ni = 3;
@@ -1691,31 +2194,34 @@ static void handleTouch() {
           setAutoBootZte(!getAutoBootZte());
         }
         drawSettingsTab();
-      } else if (!isRepeat && y >= 114 && y <= 150) {
+      } else if (!isRepeat && y >= 113 && y <= 149) {
         CydTouch::lockUntilRelease();
-        if (x <= 106) {
+        if (x <= 82) {
           runTouchCalibration();
-        } else if (x <= 212) {
+        } else if (x <= 160) {
           setScreenPower(false);
+        } else if (x <= 240) {
+          show4gModal = true;
+          drawSettingsTab();
         } else {
           if (WiFi.status() != WL_CONNECTED) {
-            uiDrawBtn(214, 114, 102, 36, UiCol::BTN_RED, "CHUA WIFI", 2);
+            uiDrawBtn(242, 113, 74, 36, UiCol::BTN_RED, "NO WIFI", 2);
             delay(900);
             drawSettingsTab();
           } else {
-            uiDrawBtn(214, 114, 102, 36, UiCol::BTN_BLUE, "OTA...", 2);
+            uiDrawBtn(242, 113, 74, 36, UiCol::BTN_BLUE, "OTA...", 2);
             otaUrl = String(DEFAULT_OTA_URL);
             otaPending = true;
           }
         }
-      } else if (!isRepeat && y >= 156 && y <= 198) {
+      } else if (!isRepeat && y >= 154 && y <= 198) {
         CydTouch::lockUntilRelease();
         if (x < 159) {
           settingsPage = 0;
           drawSettingsTab();
         } else {
           saveSettings();
-          uiDrawBtn(162, 158, 154, 38, UiCol::BTN_BLUE, "DA LUU OK!", 2);
+          uiDrawBtn(162, 156, 154, 38, UiCol::BTN_BLUE, "DA LUU OK!", 2);
           delay(220);
           drawSettingsTab();
         }
@@ -1723,14 +2229,14 @@ static void handleTouch() {
     }
   }
   else if (currentTab == TAB_HISTORY) {
-    if (!isRepeat && inBox(x, y, 214, 29, 102, 34)) {
+    if (!isRepeat && inBox(x, y, 214, 28, 102, 34)) {
       CydTouch::lockUntilRelease();
       clearHistory();
       drawHistoryTab();
     }
   }
   else if (currentTab == TAB_CAN) {
-    if (!isRepeat && y >= 28 && y <= 64) {
+    if (!isRepeat && y >= 27 && y <= 63) {
       if (x <= 80)       { initCAN((canBaudIdx + 1) % 3); saveSettings(); canLogCount = 0; drawHeaderAndTabs(); drawCanTab(); }
       else if (x <= 174) { canPinSwap = !canPinSwap; initCAN(canBaudIdx); saveSettings(); canLogCount = 0; drawHeaderAndTabs(); drawCanTab(); }
       else if (x <= 250) { canLogPaused = !canLogPaused; drawCanTab(); }
@@ -2310,7 +2816,8 @@ static void mqttCallback(char* topic, byte* payload, unsigned int length) {
     if (!screenAsleep) renderCurrentTab();
   } else if (cmd == "ble_scan") {
     jkAutoConnectPaused = false;
-    jkNeedScan = true;
+    jkAutoScanConnect   = true;
+    jkNeedScan          = true;
   } else if (cmd == "ble_off") {
     if (jkAutoConnectPaused) {
       jkAutoConnectPaused = false;
@@ -2809,6 +3316,24 @@ static void handleSerial() {
     webPw = "";
     prefs.begin("zxd4000", false); prefs.putString("wPw", ""); prefs.end();
     Serial.println("WEBPW_CLEARED");
+  } else if (l == "BLESCAN") {
+    currentTab  = TAB_BMS;
+    bmsShowList = true;
+    bmsListPage = 0;
+    bleScanRunning = true;
+    if (!screenAsleep) renderCurrentTab();
+    scanBleDevicesToList();
+    Serial.printf("BMS_PICK_COUNT=%d\n", bmsPickCount);
+    for (int i = 0; i < bmsPickCount; i++) {
+      Serial.printf("  [%d] name=%s mac=%s rssi=%d jk=%d saved=%d\n",
+                    i, bmsPick[i].name.c_str(), bmsPick[i].mac.c_str(),
+                    bmsPick[i].rssi, (int)bmsPick[i].isJk, (int)bmsPick[i].isSaved);
+    }
+    if (!screenAsleep) renderCurrentTab();
+  } else if (l == "TAB SAC") {
+    currentTab = TAB_MAIN;
+    if (!screenAsleep) renderCurrentTab();
+    Serial.println("OK_TAB_SAC");
   } else if (l == "MENU") {
     safeSwitchBootMode(BOOT_FORCE_MENU, "LENH SERIAL");
   }
@@ -2920,14 +3445,19 @@ inline void loopZteMode() {
   if (bleScanReqWeb) {
     bleScanReqWeb = false;
     scanBleDevicesToList();
+    if (!screenAsleep && currentTab == TAB_BMS) drawBmsTab();
   }
 
   if (reqConnectBle) {
     reqConnectBle = false;
-    connectJkBmsByMac(reqConnectMac, reqConnectType);
+    bool ok = connectJkBmsByMac(reqConnectMac, reqConnectType);
+    if (ok) {
+      bmsShowList = false; // Ket noi thanh cong -> tu dong mo man hinh xem Cell truc quan!
+    }
     if (!screenAsleep) {
       drawHeaderAndTabs();
       if (currentTab == TAB_BMS) drawBmsTab();
+      else if (currentTab == TAB_MAIN) drawMainDynamic();
     }
   }
 
@@ -2941,16 +3471,26 @@ inline void loopZteMode() {
     jk32sMode    = savedBms[idx].is32s;
     saveJkMac();
     persistSavedBms();
-    connectJkBmsByMac(jkMac, jkAddrType);
+    bool ok = connectJkBmsByMac(jkMac, jkAddrType);
+    if (ok) bmsShowList = false;
     if (!screenAsleep) {
       drawHeaderAndTabs();
       if (currentTab == TAB_BMS) drawBmsTab();
+      else if (currentTab == TAB_MAIN) drawMainDynamic();
     }
   }
 
   if (jkNeedScan) {
     jkNeedScan = false;
-    scanAndConnectJkBms();
+    if (jkAutoScanConnect) {
+      jkAutoScanConnect = false;
+      bool ok = scanAndConnectStrongestJk();
+      if (ok) bmsShowList = false;
+    } else {
+      // Quet tu nut QUET PIN tren man hinh -> hien Danh Sach Pin JK de nguoi dung tu chon!
+      scanBleDevicesToList();
+      bmsShowList = true;
+    }
     if (!screenAsleep) {
       drawHeaderAndTabs();
       if (currentTab == TAB_BMS) drawBmsTab();
@@ -2958,36 +3498,45 @@ inline void loopZteMode() {
   }
 
   {
-    static uint32_t jkRetryAt = 4500;
+    static uint32_t jkRetryAt = 3500;
     static uint8_t  jkFails   = 0;
     if (jkConnected) {
       jkFails = 0;
     } else if (!jkAutoConnectPaused && jkMac.length() >= 11 &&
+               !(currentTab == TAB_BMS && bmsShowList) &&
                !jkNeedScan && !bleScanRunning && !reqConnectBle && reqSwitchBms < 0 &&
                millis() > jkRetryAt) {
       bool ok = connectJkBmsByMac(jkMac, jkAddrType);
       if (ok) jkFails = 0;
       else if (jkFails < 4) jkFails++;
-      jkRetryAt = millis() + 20000UL * (1UL << jkFails);
+      jkRetryAt = millis() + 25000UL * (1UL << jkFails);
       if (!screenAsleep) {
         drawHeaderAndTabs();
         if (currentTab == TAB_BMS) drawBmsTab();
+        else if (currentTab == TAB_MAIN) drawMainDynamic();
       }
     }
   }
 
   {
     static uint32_t lastJkKick = 0;
+    static bool     jbdToggle  = false;
     uint32_t now = millis();
-    if (jkConnected && ((jkPackV < 1.0f && now - lastJkKick >= 2500UL) ||
-                        (now - jkLastRxMs >= 4500UL && now - lastJkKick >= 3000UL))) {
-      lastJkKick = now;
-      jkSendCmd(0x96);
+    if (jkConnected) {
+      if (bmsIsJbd && jbdWriteChar && now - lastJkKick >= 1400UL) {
+        lastJkKick = now;
+        jbdToggle = !jbdToggle;
+        jbdSendPoll(jbdWriteChar, jbdToggle ? 0x03 : 0x04);
+      } else if (!bmsIsJbd && ((jkPackV < 1.0f && now - lastJkKick >= 2500UL) ||
+                               (now - jkLastRxMs >= 4500UL && now - lastJkKick >= 3000UL))) {
+        lastJkKick = now;
+        jkSendCmd(0x96);
+      }
     }
   }
 
   if (jkConnected && (!jkClient || !jkClient->isConnected() || millis() - jkLastRxMs > 15000UL)) {
-    jkConnected = false;
+    disconnectJkBms(false);
     if (!screenAsleep) {
       drawHeaderAndTabs();
       if (currentTab == TAB_BMS) drawBmsTab();

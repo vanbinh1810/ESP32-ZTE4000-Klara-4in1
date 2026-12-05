@@ -1624,20 +1624,53 @@ static void startMakitaMode() {
 }
 
 // ============================================================================
-//  MAN HINH MENU CHINH 4-TRONG-1 (LUOI 2x2 O VUONG LON CUC DE BAM!)
+//  MAN HINH MENU CHINH 4-TRONG-1 (THE DO HOA + ICON TRUC QUAN DE NHIN)
 // ============================================================================
-static void drawMainTile(int x, int y, int w, int h, uint16_t bg, uint16_t border,
+static void drawMenuIcon(int idx, int cx, int cy, uint16_t accent) {
+  if (idx == 0) {
+    // Icon Bo sac + Tia set
+    tft.drawRoundRect(cx - 12, cy - 12, 24, 24, 5, accent);
+    tft.fillTriangle(cx + 2, cy - 9, cx - 6, cy + 1, cx + 1, cy + 1, UiCol::YELLOW);
+    tft.fillTriangle(cx - 1, cy - 1, cx + 6, cy - 1, cx - 2, cy + 9, UiCol::YELLOW);
+  } else if (idx == 1) {
+    // Icon Dong ho toc do IC FOC
+    tft.drawCircle(cx, cy + 2, 12, accent);
+    tft.drawLine(cx, cy + 2, cx + 8, cy - 5, UiCol::YELLOW);
+    tft.fillCircle(cx, cy + 2, 3, UiCol::TEXT);
+  } else if (idx == 2) {
+    // Icon Pin xe dien VinFast
+    tft.drawRoundRect(cx - 12, cy - 8, 22, 16, 3, accent);
+    tft.fillRect(cx + 10, cy - 4, 3, 8, accent);
+    tft.fillRect(cx - 9, cy - 5, 5, 10, UiCol::GREEN_TXT);
+    tft.fillRect(cx - 2, cy - 5, 5, 10, UiCol::GREEN_TXT);
+  } else {
+    // Icon Pin truot Makita 18V
+    tft.drawRoundRect(cx - 12, cy - 6, 24, 15, 3, accent);
+    tft.fillRect(cx - 7, cy - 10, 14, 4, UiCol::YELLOW);
+    tft.fillRect(cx - 8, cy - 1, 4, 6, UiCol::CYAN);
+    tft.fillRect(cx - 2, cy - 1, 4, 6, UiCol::CYAN);
+    tft.fillRect(cx + 4, cy - 1, 4, 6, UiCol::CYAN);
+  }
+}
+
+static void drawMainTile(int idx, int x, int y, int w, int h, uint16_t hdrBg, uint16_t border,
                          const char* title, const char* sub1, const char* sub2) {
-  tft.fillRoundRect(x, y, w, h, 8, bg);
+  tft.fillRoundRect(x, y, w, h, 8, UiCol::CARD);
+  tft.fillRoundRect(x, y, w, 28, 8, hdrBg);
+  tft.fillRect(x, y + 20, w, 8, hdrBg);
   tft.drawRoundRect(x, y, w, h, 8, border);
-  tft.drawRoundRect(x + 1, y + 1, w - 2, h - 2, 7, border);
+
   tft.setTextDatum(MC_DATUM);
-  tft.setTextColor(UiCol::TEXT, bg);
-  tft.drawString(title, x + w / 2, y + 24, 2);
-  tft.setTextColor(UiCol::YELLOW, bg);
-  tft.drawString(sub1,  x + w / 2, y + 50, 2);
-  tft.setTextColor(UiCol::MUTED, bg);
-  tft.drawString(sub2,  x + w / 2, y + 74, 2);
+  tft.setTextColor(UiCol::TEXT, hdrBg);
+  tft.drawString(title, x + w / 2, y + 14, 2);
+
+  drawMenuIcon(idx, x + 22, y + 61, border);
+
+  tft.setTextDatum(ML_DATUM);
+  tft.setTextColor(UiCol::YELLOW, UiCol::CARD);
+  tft.drawString(sub1, x + 40, y + 50, 2);
+  tft.setTextColor(UiCol::MUTED, UiCol::CARD);
+  tft.drawString(sub2, x + 40, y + 73, 2);
 }
 
 static void drawMainMenu() {
@@ -1654,21 +1687,21 @@ static void drawMainMenu() {
 
   bool autoZte = getAutoBootZte();
   uiDrawBtn(150, 3, 94, 28, autoZte ? UiCol::BTN_GREEN : UiCol::BTN_GRAY,
-            autoZte ? "BOOT: ZTE" : "BOOT: MENU", 1, UiCol::TEXT, UiCol::CYAN);
-  uiDrawBtn(248, 3, 68, 28, UiCol::BTN_BLUE, "CAN CAM", 1, UiCol::TEXT, 0xFFFF);
+            autoZte ? "KD:SAC ZTE" : "KD:MENU", 2, UiCol::TEXT, UiCol::CYAN);
+  uiDrawBtn(248, 3, 68, 28, UiCol::BTN_BLUE, "CAN CAM", 2, UiCol::TEXT, 0xFFFF);
 
-  // Luoi 2x2 o lon (151 x 96 px moi o!)
-  drawMainTile(6,   38, 151, 96, UiCol::BTN_ORANGE, UiCol::YELLOW,
-               "1. SAC ZTE 4000", "JK BMS + 4G", "42-58.5V | 5-75A");
+  // Luoi 2x2 the do hoa truc quan (151 x 96 px moi o)
+  drawMainTile(0, 6,   38, 151, 96, UiCol::BTN_ORANGE, UiCol::YELLOW,
+               "SAC ZTE 4000", "JK BMS + 4G", "42-58V 75A");
 
-  drawMainTile(163, 38, 151, 96, UiCol::BTN_BLUE, UiCol::CYAN,
-               "2. MO TOC IC", "LingBo .foc", "19 file Klara/Pega");
+  drawMainTile(1, 163, 38, 151, 96, UiCol::BTN_BLUE, UiCol::CYAN,
+               "MO TOC LINGBO", "19 File .FOC", "Klara / Pega");
 
-  drawMainTile(6,   139, 151, 96, UiCol::BTN_GREEN, UiCol::GREEN_TXT,
-               "3. PIN VINFAST", "Pack B / LFP", "Doc/Xoa Loi CAN");
+  drawMainTile(2, 6,   139, 151, 96, UiCol::BTN_GREEN, UiCol::GREEN_TXT,
+               "PIN VINFAST", "Pack B / LFP", "Doc/Xoa Loi");
 
-  drawMainTile(163, 139, 151, 96, UiCol::BTN_TEAL, UiCol::CYAN,
-               "4. PIN MAKITA", "18V 1-Wire", "Doc Cell / Reset");
+  drawMainTile(3, 163, 139, 151, 96, UiCol::BTN_PURPLE, UiCol::CYAN,
+               "PIN MAKITA 18V", "1-Wire OBI", "Cell & Reset");
 }
 
 static void handleMenuTouch(int x, int y, bool isRepeat) {
