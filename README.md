@@ -12,7 +12,7 @@ Bộ firmware hợp nhất **2 phần mềm vào chung 1 bo màn hình cảm ứ
 
 ### ⚡ Chế độ 1: Sạc Thông Minh ZTE ZXD4000 + Giám Sát Pin JK BMS (BLE / Web LAN / 4G MQTT)
 - Điều khiển nguồn sạc **ZTE ZXD4000 (42–58.5V, 5–75A)** qua **CAN Bus (`500K / 125K / 250K`)**, tự động phục hồi `BUS_OFF`, hỗ trợ lưu mức V/A mặc định Offline an toàn vào EEPROM (`0x12780022`).
-- Giám sát không dây **JK BMS qua Bluetooth BLE** (tự nhận diện chuẩn khung `JK02_24S` & `JK02_32S`, hiển thị tới **32 cell**, lưu danh sách 5 pin, có nút **Nhường BLE cho App ĐT**).
+- Giám sát không dây **JK BMS qua Bluetooth BLE** (tự nhận diện chuẩn khung `JK02_24S` & `JK02_32S`, hiển thị tới **32 cell**, lưu tới **8 bộ pin**, hiển thị **Danh sách chọn Pin JK trực tiếp trên màn hình cảm ứng 2.8"** sắp xếp theo vạch sóng dBm mạnh nhất, có nút **Nhường BLE cho App ĐT**).
 - **Bảo vệ an toàn đa tầng luôn bật:** Quá áp từng cell JK BMS (`cellLimit`), quá nhiệt ZXD4000 (`>= 75°C`), quá nhiệt MOS/Pin BMS, BMS đóng MOS sạc, mất CAN `> 15s` khi đang sạc, giới hạn giờ tối đa, ngắt khi không cắm tải, **Khởi động mềm (`+5A/s`)**, **Giảm dòng theo nhiệt độ (Thermal Derating)** và **Dừng sạc theo mức `SOC %` mục tiêu (`50%–100%`)**.
 - Điều tốc **Quạt làm mát PWM 25 kHz** trên `GPIO 26` (Tự động theo nhiệt ZXD4000/BMS hoặc chỉnh tay `0–100%`).
 - Tích hợp **Web UI nội bộ** (`http://192.168.4.1` hoặc Wi-Fi nhà `http://zxd4000.local`), **Điều khiển từ xa qua 4G MQTT** bảo mật chữ ký số **`HMAC-SHA256` + `seq`**, và **cập nhật OTA** trực tuyến / nạp file `.bin` qua trình duyệt.
